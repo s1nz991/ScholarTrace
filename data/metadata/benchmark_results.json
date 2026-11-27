@@ -1,0 +1,180 @@
+{
+  "benchmark_config": {
+    "seed": 2026,
+    "k": 5,
+    "w": 4,
+    "min_passage_length": 8,
+    "reference_corpus_size": 40,
+    "words_per_reference_doc": 600,
+    "total_reference_tokens": 24000,
+    "num_queries": 12,
+    "ground_truth_criterion": "Same source_doc_id AND token-interval IoU >= 0.50"
+  },
+  "index_metrics": {
+    "index_construction_time_ms": 488.16,
+    "unique_fingerprints_indexed": 9480,
+    "total_fingerprint_postings": 9480
+  },
+  "detection_accuracy": {
+    "true_positives": 20,
+    "false_positives": 0,
+    "false_negatives": 0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "f1_score": 1.0
+  },
+  "indexed_vs_brute_force": {
+    "avg_indexed_analysis_ms": 2.515,
+    "avg_brute_force_analysis_ms": 275.283,
+    "speedup_factor": 109.45,
+    "avg_candidates_retrieved": 1.67,
+    "brute_force_docs_scanned_per_query": 40,
+    "exact_interval_agreement_queries": "12/12"
+  },
+  "per_query": [
+    {
+      "query_id": "bench_q_0",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.451,
+      "brute_force_exact_ms": 314.87,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_1",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.512,
+      "brute_force_exact_ms": 300.039,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_2",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.317,
+      "brute_force_exact_ms": 280.189,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_3",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.551,
+      "brute_force_exact_ms": 293.418,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_4",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.592,
+      "brute_force_exact_ms": 249.346,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_5",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.366,
+      "brute_force_exact_ms": 251.198,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_6",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.385,
+      "brute_force_exact_ms": 252.605,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_7",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 3.713,
+      "brute_force_exact_ms": 264.656,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_8",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.399,
+      "brute_force_exact_ms": 265.366,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_9",
+      "ground_truth_passages": 2,
+      "predicted_passages": 2,
+      "tp": 2,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.278,
+      "brute_force_exact_ms": 267.797,
+      "candidates_retrieved": 2,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_10",
+      "ground_truth_passages": 0,
+      "predicted_passages": 0,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.266,
+      "brute_force_exact_ms": 282.347,
+      "candidates_retrieved": 0,
+      "brute_force_docs_scanned": 40
+    },
+    {
+      "query_id": "bench_q_11",
+      "ground_truth_passages": 0,
+      "predicted_passages": 0,
+      "tp": 0,
+      "fp": 0,
+      "fn": 0,
+      "indexed_exact_ms": 2.352,
+      "brute_force_exact_ms": 281.566,
+      "candidates_retrieved": 0,
+      "brute_force_docs_scanned": 40
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+[SYNTHETIC DEMO SUBMISSION — FOR EVALUATION WALKTHROUGH ONLY]
+
+This synthetic demonstration passage combines original academic framing with exact excerpts from two indexed open-access papers (Attention Is All You Need and BERT) plus a lightly modified excerpt from Adam to demonstrate ScholarTrace's exact matching, multi-source ranking, interval merging, and bounded LCS detection.
+
+1. Introduction (Original Text)
+Modern neural architectures for natural language processing and large-scale optimization have transformed empirical machine learning benchmarks across university research laboratories. Evaluating lexical reuse transparently requires deterministic algorithms whose intermediate states can be audited step by step.
+
+2. Sequence Modeling Background (Exact Excerpt from Attention Is All You Need, 2017)
+The dominant sequence transduction models are based on complex recurrent or convolutional neural networks that include an encoder and a decoder. The best performing models also connect the encoder and decoder through an attention mechanism.
+
+3. Pre-trained Representations (Exact Excerpt from BERT, 2018)
+We introduce a new language representation model called BERT, which stands for Bidirectional Encoder Representations from Transformers. Unlike recent language representation models, BERT is designed to pre-train deep bidirectional representations from unlabeled text by jointly conditioning on both left and right context in all layers.
+
+4. Optimization Notes (Lightly Modified Excerpt from Adam, 2014)
+We propose Adam, an efficient method for stochastic gradient optimization that requires only first-order gradients with minimal memory overhead. The procedure computes individual adaptive learning rates for distinct parameters from estimates of first and second moments of the gradients.
+
+5. Conclusion (Original Text)
+By combining Rabin-Karp rolling hashing, monotonic-deque Winnowing, inverted indexing, diagonal anchor extension, bounded dynamic programming, interval merging, and explicit Merge Sort ranking, ScholarTrace separates exact textual overlap from potential modified passages while avoiding double-counting.
