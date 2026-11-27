@@ -1,47 +1,95 @@
-# ScholarTrace — Academic Paper Similarity Detection System
+# ScholarTrace — ISO C17 Academic Paper Similarity Detection System
 
-**ScholarTrace** is a full-stack academic paper similarity detection web application engineered as a university **Data Structures and Algorithms (DSA)** semester project. Users upload PDF, DOCX, or TXT manuscripts (or paste academic prose) to compare submissions against a persistent local repository of full-text academic papers and inspect color-coded highlights, ranked source attributions, side-by-side passages, and live intermediate DSA pipeline states.
+**ScholarTrace** is a standalone **ISO C17** academic paper similarity detection engine, terminal CLI, and embedded web server engineered as a university **Data Structures and Algorithms (DSA)** semester project.
 
-> **Academic Integrity Notice**: Similarity percentages measure lexical overlap against papers indexed in the local ScholarTrace repository. Textual overlap can include properly cited definitions, standard methodology phrasing, or quotations, and **must not** be treated as definitive evidence of plagiarism.
+A single compiled C binary (`./scholartrace`) runs:
+- **Standalone Terminal Mode** (no browser required): analyze PDF, DOCX, TXT, or pasted text, manage the SQLite paper repository, import open-access arXiv papers, and trace every DSA stage directly in the terminal.
+- **Unified Web Server Mode** (`./scholartrace serve` on **`http://127.0.0.1:8080`**): serves both the bundled static frontend UI (`web/`) and all `/api/*` REST endpoints from a single C process with **zero Python or Node.js runtime dependencies**.
 
----
-
-## Algorithmic Reference & Independence Acknowledgement
-
-ScholarTrace uses **[JPlag](https://github.com/jplag/JPlag)** as a conceptual and architectural reference for token-based similarity detection, anchor matching, and side-by-side comparison reports. Whereas JPlag targets programming source code, ScholarTrace is an **independent, from-scratch implementation** tailored for natural-language academic research papers. It is not a fork of JPlag, does not share JPlag's Git history, and reuses zero upstream JPlag code.
-
-Other foundational algorithmic references:
-- M. O. Rabin & R. M. Karp (1987), *Efficient randomized pattern-matching algorithms* (polynomial rolling hash).
-- S. Schleimer, D. S. Wilkerson, & A. Aiken (SIGMOD 2003), *Winnowing: Local Algorithms for Document Fingerprinting*.
+> **Academic Integrity Notice**: Similarity percentages measure lexical overlap against papers indexed in the local ScholarTrace repository. Textual overlap can include properly cited definitions, standard methodology phrasing, or quotations, and **must not** be interpreted as definitive evidence of plagiarism or proof that a matching reference is the original author of a passage.
 
 ---
 
-## Core DSA Implementations (`backend/app/algorithms/`)
+## Algorithmic Reference & Third-Party Acknowledgements
 
-| Module | Algorithm / Data Structure | Complexity |
+- **[JPlag](https://github.com/jplag/JPlag)**: Referenced strictly for high-level conceptual architecture (token-based similarity detection, anchor matching, and side-by-side comparison reports). ScholarTrace is an **independent ISO C17 implementation** for natural-language academic manuscripts with zero JPlag code or Git history.
+- **Foundational Algorithms**: Rabin & Karp (1987) polynomial rolling hash; Schleimer, Wilkerson, & Aiken (SIGMOD 2003) Winnowing document fingerprinting.
+- **Bundled Third-Party C Libraries** (`third_party/`, licenses preserved):
+  - **SQLite 3.49.1 Amalgamation** (`third_party/sqlite/`) — Public Domain
+  - **cJSON 1.7.18** (`third_party/cjson/LICENSE`) — MIT License
+  - **CivetWeb 1.16** (`third_party/civetweb/LICENSE.md`) — MIT License
+  - **miniz 3.0.2** (`third_party/miniz/LICENSE`) — MIT License (pure-C DOCX ZIP extraction)
+- **External Runtime Utilities** (invoked securely via POSIX `fork()` + `execvp()`, never via shell):
+  - **Poppler `pdftotext`** — page-aware PDF text extraction preserving `\f` page breaks.
+  - **`curl`** — optional SSRF-restricted open-access arXiv full-text PDF import.
+
+---
+
+## Core ISO C17 DSA Implementations (`include/` & `src/`)
+
+| Module | Custom Data Structures & Algorithms | Complexity |
 |---|---|---|
-| `tokenizer.py` | Page-aware normalizer & tokenizer (preserves char offsets, pages, stop words; joins line-break hyphens; optional quote/bibliography exclusions) | $O(C + N \log P)$ |
-| `rolling_hash.py` | Deterministic 61-bit Rabin–Karp polynomial rolling hash over word k-grams (`k = 5`, $M = 2^{61}-1$) + explicit collision verification | $O(1)$ per rolling step |
-| `winnowing.py` | Sliding-window minimum fingerprint selection using a **monotonic deque** (`w = 4`, rightmost-minimum tie-breaking, deduplicated) | $O(N)$ strictly |
-| `inverted_index.py` | Persistent hash-table inverted index (`fingerprint -> [(doc_id, token_pos)]`) with reverse doc map & frequency caps | $O(F_q + A)$ lookup |
-| `passage_matcher.py` | Verified anchor validation, diagonal grouping `(q - s)`, bidirectional exact extension (`min_passage_length = 8`), deduplication | $O(A \log A + T_{\text{ext}})$ |
-| `lcs.py` | Bounded token-level **Longest Common Subsequence** DP + traceback (`W <= 120` tokens) for lightly modified candidate passages | $O(W^2)$ per window |
-| `intervals.py` | Interval sorting & merging over query token offsets (union coverage — zero double-counting) | $O(M \log M)$ |
-| `merge_sort.py` | Explicit top-down stable **Merge Sort** for source ranking with deterministic `doc_id` tie-breaking | $O(K \log K)$ worst-case |
-| `similarity.py` | Unified scoring (`unique_matched_eligible / total_eligible × 100`) & live step-by-step algorithm tracing | End-to-end pipeline |
+| `src/tokenizer.c` | Page-aware normalizer & tokenizer (preserves char offsets, 1-based pages, stop words; joins line-break hyphens; expands UTF-8 ligatures `ﬁ`/`ﬂ`; optional quote & bibliography exclusions) | $O(C + N \log P)$ |
+| `src/rolling_hash.c` | Pure ISO C17 61-bit Mersenne prime (`2^61 - 1`) modular arithmetic (`st_mulmod61`), deterministic word hash, $O(1)$ Rabin–Karp rolling k-gram updates (`k=5`), collision verifier | $O(1)$ per step |
+| `src/winnowing.c` | Custom circular-buffer **monotonic deque** (`StIndexDeque`) selecting rightmost window minimum (`w=4`) with position deduplication & step tracing | $O(N)$ strictly |
+| `src/inverted_index.c` | Custom separate-chaining **hash table** with SplitMix64 mixing & dynamic $2\times$ rehashing, reverse doc posting table for $O(F_{\text{doc}})$ deletion, repetition & DF frequency caps | $O(F_q + A)$ lookup |
+| `src/passage_matcher.c` | Exact collision rejection, diagonal grouping (`q - s`), bidirectional token extension (`min_passage_length=8`), per-source deduplication | $O(A \log A + T_{\text{ext}})$ |
+| `src/lcs.c` | Bounded token-level **Longest Common Subsequence** explicit 2D DP table + traceback (`W <= 120` tokens) with dense step-gap filtering (`potential_modified`) | $O(W^2)$ bounded |
+| `src/intervals.c` | Interval sorting (via `st_merge_sort`) & merging + bitmask union coverage preventing double-counting across overlapping/multi-source matches | $O(M \log M)$ |
+| `src/merge_sort.c` | Explicit top-down stable **Merge Sort** (`st_merge_sort`) with auxiliary buffer and deterministic `doc_id` tie-breaking | $O(K \log K)$ worst-case |
+| `src/similarity.c` | Unified exact + additional LCS similarity computation & live 7-stage pipeline tracer | End-to-end |
 
 ---
 
-## Key Features
+## Building & Running ScholarTrace (ISO C17)
 
-- **Multi-Format Document Ingestion**: PDF (PyMuPDF with page-number tracking and encrypted/scanned PDF detection), DOCX (`python-docx`), TXT, and pasted text.
-- **Persistent Academic Paper Repository**: SQLite-backed storage with startup inverted-index recovery, multi-file upload, search, deletion, and SSRF-protected open-access full-text **arXiv** paper import.
-- **Interactive Similarity Report**:
-  - Overall similarity %, separate Exact vs Additional Modified (LCS) metrics, active exclusion banners.
-  - Color-coded highlights on extracted text with page dividers.
-  - Click any highlighted passage for **side-by-side comparison** with actual reference text, page numbers, authors, year, DOI, and source URL — including a **multi-source switcher** when multiple papers match the same passage.
-  - Filters by match type and source, plus **Download JSON** and **Print / Save PDF**.
-- **Live DSA Algorithm Visualization (`/visualizer`)**: Runs `POST /api/algorithms/trace` on real input text and displays actual outputs for Tokenization, k-grams, Rolling Hashes, Winnowing Monotonic Deque steps, Inverted Index lookups, Passage Extension, Interval Merging, and Similarity Computation.
+### Prerequisites
+- **GCC** (or Clang) supporting ISO C17 (`-std=c17`) and **GNU Make**
+- **Poppler `pdftotext`** (for PDF text extraction)
+- **No Python or Node.js required at runtime!**
+
+### 1. Build the C17 Binary
+```bash
+make
+```
+*(Compiles all first-party C17 code with `-std=c17 -O2 -Wall -Wextra -Wpedantic` into `./scholartrace`.)*
+
+### 2. Run the Unified Web Server (Port 8080)
+```bash
+./scholartrace serve --port 8080
+```
+Open **`http://127.0.0.1:8080`** in your browser. Both the compiled static frontend (`web/`) and all `/api/*` endpoints are served from this single C17 binary.
+
+### 3. Run Standalone Terminal CLI (Without Browser)
+```bash
+# Inspect indexed repository stats
+./scholartrace stats
+
+# List or search indexed reference papers
+./scholartrace list
+./scholartrace list --search "Attention"
+
+# Add a local PDF, DOCX, or TXT reference paper
+./scholartrace add paper.pdf --title "My Reference Paper" --authors "A. Author, B. Author" --year 2024
+
+# Import a real open-access full-text paper from arXiv (SSRF-restricted to arxiv.org)
+./scholartrace import 1706.03762
+
+# Analyze a submitted paper directly in the terminal
+./scholartrace analyze data/fixtures/synthetic_demo_submission.txt --title "Demo Submission"
+
+# Run live 7-stage DSA pipeline trace in the terminal
+./scholartrace trace "The dominant sequence transduction models are based on complex recurrent or convolutional neural networks that include an encoder and a decoder."
+
+# Rebuild SQLite inverted index in C17
+./scholartrace rebuild-index
+```
+
+### 4. Run Automated C17 Tests & Benchmarks
+```bash
+make test    # Builds & runs build/test_scholartrace (15 C17 test groups covering all mandatory cases)
+make bench   # Builds & runs build/benchmark_c (40-doc synthetic benchmark vs brute-force baseline)
+```
 
 ---
 
@@ -49,99 +97,23 @@ Other foundational algorithmic references:
 
 ```text
 ScholarTrace/
-  backend/
-    app/
-      main.py
-      database.py
-      api/routes.py
-      algorithms/        # 9 pure-Python DSA modules
-      services/          # document_parser, paper_importer, paper_repository, report_service
-      models/schemas.py
-    tests/               # 22 pytest unit & integration tests
-    requirements.txt
-  frontend/
-    src/
-      App.jsx
-      components/        # HighlightPalette, PassageInspector
-      pages/             # DashboardPage, RepositoryPage, ReportPage, VisualizerPage
-      services/api.js
-      test/              # Vitest + React Testing Library source attribution test
-    package.json
+  Makefile                 # Builds scholartrace, build/test_scholartrace, build/benchmark_c
+  include/                 # 14 C17 public headers (st_*.h)
+  src/                     # 14 first-party ISO C17 source modules
+  tests/test_scholartrace.c # Native C17 automated test suite
+  bench/benchmark_c.c      # Native C17 deterministic benchmark (Index vs Brute Force)
+  third_party/             # Official SQLite, cJSON, CivetWeb, miniz (+ LICENSE files)
+  web/                     # Bundled compiled static frontend served on port 8080
+  frontend/                # React + Vite frontend source & Vitest UI attribution test
   data/
-    fixtures/            # Clearly labeled synthetic demo submission
-    metadata/            # Seeded corpus manifest & benchmark JSON
+    fixtures/              # Clearly labeled synthetic demo submission
+    metadata/              # Seeded corpus manifest & verified benchmark JSONs
   docs/
     ARCHITECTURE.md
     DSA_CONCEPTS.md
     ALGORITHM_COMPLEXITY.md
     TEST_RESULTS.md
     VIVA_GUIDE.md
-  scripts/
-    seed_corpus.py       # Downloads & indexes 15 real full-text open-access arXiv papers
-    benchmark.py         # Deterministic benchmark + inverted-index vs brute-force baseline
   PROJECT_PLAN.md
   README.md
 ```
-
----
-
-## Local Setup & Startup Instructions
-
-### Prerequisites
-- Python **3.11+**
-- Node.js **18+** and `npm`
-
-### 1. Backend Setup
-```bash
-cd backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 2. Seed Open-Access Reference Corpus (Optional, Recommended)
-Downloads and indexes 15 real full-text open-access papers from arXiv into `data/scholartrace.db`:
-```bash
-python scripts/seed_corpus.py
-```
-
-### 3. Start Backend API (`http://127.0.0.1:8000`)
-```bash
-cd backend
-.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
-```
-API docs are available at `http://127.0.0.1:8000/docs`.
-
-### 4. Start Frontend App (`http://127.0.0.1:5173`)
-```bash
-cd frontend
-npm install
-npm run dev
-```
-Open **`http://127.0.0.1:5173`** in your browser.
-
----
-
-## Running Tests & Benchmarks
-
-```bash
-# Backend unit & integration tests (22 tests covering mandatory cases 1–19)
-cd backend && .venv/bin/python -m pytest -v
-
-# Frontend source attribution & multi-source UI test (Test #20)
-cd frontend && npm test
-
-# Deterministic synthetic benchmark (Precision/Recall/F1 + Index vs Brute-Force speedup)
-backend/.venv/bin/python scripts/benchmark.py
-```
-
----
-
-## Documentation
-
-- [Architecture Overview](docs/ARCHITECTURE.md)
-- [Core DSA Concepts & Pseudocode](docs/DSA_CONCEPTS.md)
-- [Time & Space Complexity Analysis](docs/ALGORITHM_COMPLEXITY.md)
-- [Verified Test & Benchmark Results](docs/TEST_RESULTS.md)
-- [DSA Viva Examination Guide (22 Q&A)](docs/VIVA_GUIDE.md)
-- [Project Plan & Status](PROJECT_PLAN.md)

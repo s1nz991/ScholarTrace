@@ -1,0 +1,1335 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "st_repository.h"
+#include "st_rolling_hash.h"
+#include "st_winnowing.h"
+#include "sqlite3.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <inttypes.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+struct StRepository {
+    sqlite3 *db;
+    char *db_path;
+    char *papers_dir;
+    int k;
+    int w;
+    StInvertedIndex *index;
+    StPaperRecord *papers;
+    size_t paper_count;
+    size_t paper_cap;
+    pthread_mutex_t lock;
+};
+
+static void set_err(char *buf, size_t sz, const char *msg) {
+    if (buf && sz > 0) snprintf(buf, sz, "%s", msg ? msg : "Repository error");
+}
+
+static void mkdir_p(const char *path) {
+    if (!path || !*path) return;
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    size_t len = strlen(tmp);
+    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static void ensure_parent_dir(const char *filepath) {
+    const char *slash = strrchr(filepath, '/');
+    if (!slash) return;
+    size_t dlen = (size_t)(slash - filepath);
+    if (dlen == 0 || dlen >= 500) return;
+    char dir[512];
+    memcpy(dir, filepath, dlen);
+    dir[dlen] = '\0';
+    mkdir_p(dir);
+}
+
+static void format_utc_iso8601(char *buf, size_t sz) {
+    time_t now = time(NULL);
+    struct tm tm_utc;
+    gmtime_r(&now, &tm_utc);
+    strftime(buf, sz, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+}
+
+static void generate_id(const char *prefix, char *buf, size_t sz) {
+    static unsigned int seq = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t r = ((uint64_t)ts.tv_sec << 20) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 12) ^ (++seq);
+    snprintf(buf, sz, "%s_%012" PRIx64, prefix, r & UINT64_C(0xFFFFFFFFFFFF));
+}
+
+static void paper_record_free(StPaperRecord *rec) {
+    if (!rec) return;
+    free(rec->id);
+    free(rec->title);
+    free(rec->authors_json);
+    free(rec->doi);
+    free(rec->source_url);
+    free(rec->license_info);
+    free(rec->source_type);
+    free(rec->file_format);
+    free(rec->original_filename);
+    free(rec->stored_file_path);
+    free(rec->created_at);
+    st_tokenized_doc_free(&rec->tokenized);
+    memset(rec, 0, sizeof(*rec));
+}
+
+static char *authors_csv_to_json(const char *authors_csv) {
+    cJSON *arr = cJSON_CreateArray();
+    if (authors_csv && *authors_csv) {
+        const char *p = authors_csv;
+        while (*p) {
+            while (*p == ' ' || *p == ',' || *p == '\t') p++;
+            if (!*p) break;
+            const char *start = p;
+            while (*p && *p != ',') p++;
+            const char *end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            if (end > start) {
+                char *item = st_strndup(start, (size_t)(end - start));
+                if (item) {
+                    cJSON_AddItemToArray(arr, cJSON_CreateString(item));
+                    free(item);
+                }
+            }
+        }
+    }
+    if (cJSON_GetArraySize(arr) == 0) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString("Unknown Author"));
+    }
+    char *json_str = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    return json_str;
+}
+
+static int parse_page_spans_json(const char *json_str, StPageSpan **out_spans, size_t *out_count) {
+    *out_spans = NULL;
+    *out_count = 0;
+    if (!json_str) return -1;
+    cJSON *arr = cJSON_Parse(json_str);
+    if (!arr || !cJSON_IsArray(arr)) {
+        cJSON_Delete(arr);
+        return -1;
+    }
+    int n = cJSON_GetArraySize(arr);
+    if (n <= 0) {
+        cJSON_Delete(arr);
+        return 0;
+    }
+    StPageSpan *spans = (StPageSpan *)calloc((size_t)n, sizeof(StPageSpan));
+    if (!spans) {
+        cJSON_Delete(arr);
+        return -1;
+    }
+    size_t valid = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *row = cJSON_GetArrayItem(arr, i);
+        if (cJSON_IsArray(row) && cJSON_GetArraySize(row) >= 3) {
+            spans[valid].page_number = cJSON_GetArrayItem(row, 0)->valueint;
+            spans[valid].char_start = (size_t)cJSON_GetArrayItem(row, 1)->valuedouble;
+            spans[valid].char_end = (size_t)cJSON_GetArrayItem(row, 2)->valuedouble;
+            valid++;
+        }
+    }
+    cJSON_Delete(arr);
+    *out_spans = spans;
+    *out_count = valid;
+    return 0;
+}
+
+static char *serialize_page_spans_json(const StPageSpan *spans, size_t count) {
+    cJSON *arr = cJSON_CreateArray();
+    for (size_t i = 0; i < count; i++) {
+        cJSON *row = cJSON_CreateArray();
+        cJSON_AddItemToArray(row, cJSON_CreateNumber(spans[i].page_number));
+        cJSON_AddItemToArray(row, cJSON_CreateNumber((double)spans[i].char_start));
+        cJSON_AddItemToArray(row, cJSON_CreateNumber((double)spans[i].char_end));
+        cJSON_AddItemToArray(arr, row);
+    }
+    char *s = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    return s;
+}
+
+static int init_schema(sqlite3 *db, char *err_buf, size_t err_sz) {
+    const char *ddl =
+        "PRAGMA foreign_keys = ON;"
+        "PRAGMA journal_mode = WAL;"
+        "CREATE TABLE IF NOT EXISTS papers ("
+        "  id TEXT PRIMARY KEY,"
+        "  title TEXT NOT NULL,"
+        "  authors_json TEXT NOT NULL,"
+        "  year INTEGER,"
+        "  doi TEXT,"
+        "  source_url TEXT,"
+        "  license TEXT,"
+        "  source_type TEXT NOT NULL DEFAULT 'uploaded_reference',"
+        "  file_format TEXT NOT NULL,"
+        "  original_filename TEXT,"
+        "  stored_file_path TEXT,"
+        "  page_count INTEGER NOT NULL DEFAULT 1,"
+        "  token_count INTEGER NOT NULL DEFAULT 0,"
+        "  fingerprint_count INTEGER NOT NULL DEFAULT 0,"
+        "  full_text TEXT NOT NULL,"
+        "  page_spans_json TEXT NOT NULL,"
+        "  indexed INTEGER NOT NULL DEFAULT 1,"
+        "  created_at TEXT NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS fingerprints ("
+        "  fingerprint_hash INTEGER NOT NULL,"
+        "  doc_id TEXT NOT NULL,"
+        "  token_position INTEGER NOT NULL,"
+        "  FOREIGN KEY (doc_id) REFERENCES papers(id) ON DELETE CASCADE"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_fingerprints_hash ON fingerprints(fingerprint_hash);"
+        "CREATE INDEX IF NOT EXISTS idx_fingerprints_doc ON fingerprints(doc_id);"
+        "CREATE TABLE IF NOT EXISTS reports ("
+        "  id TEXT PRIMARY KEY,"
+        "  submission_title TEXT NOT NULL,"
+        "  submission_format TEXT NOT NULL,"
+        "  overall_similarity REAL NOT NULL,"
+        "  exact_similarity REAL NOT NULL,"
+        "  additional_approx_similarity REAL NOT NULL,"
+        "  source_count INTEGER NOT NULL,"
+        "  created_at TEXT NOT NULL,"
+        "  report_json TEXT NOT NULL"
+        ");";
+
+    char *sql_err = NULL;
+    if (sqlite3_exec(db, ddl, NULL, NULL, &sql_err) != SQLITE_OK) {
+        set_err(err_buf, err_sz, sql_err ? sql_err : "Failed initializing SQLite schema.");
+        sqlite3_free(sql_err);
+        return -1;
+    }
+    return 0;
+}
+
+static const char *col_text(sqlite3_stmt *stmt, int col) {
+    const unsigned char *t = sqlite3_column_text(stmt, col);
+    return t ? (const char *)t : NULL;
+}
+
+static int load_all_from_db(StRepository *repo) {
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT id, title, authors_json, year, doi, source_url, license, source_type, "
+        "file_format, original_filename, stored_file_path, page_count, token_count, "
+        "fingerprint_count, full_text, page_spans_json, indexed, created_at "
+        "FROM papers ORDER BY created_at DESC;";
+
+    if (sqlite3_prepare_v2(repo->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (repo->paper_count == repo->paper_cap) {
+            size_t next = (repo->paper_cap == 0) ? 16 : (repo->paper_cap * 2);
+            StPaperRecord *grown = (StPaperRecord *)realloc(repo->papers, next * sizeof(StPaperRecord));
+            if (!grown) {
+                sqlite3_finalize(stmt);
+                return -1;
+            }
+            repo->papers = grown;
+            repo->paper_cap = next;
+        }
+        StPaperRecord *rec = &repo->papers[repo->paper_count];
+        memset(rec, 0, sizeof(*rec));
+
+        rec->id = st_strdup(col_text(stmt, 0));
+        rec->title = st_strdup(col_text(stmt, 1));
+        rec->authors_json = st_strdup(col_text(stmt, 2));
+        if (sqlite3_column_type(stmt, 3) != SQLITE_NULL) {
+            rec->has_year = 1;
+            rec->year = sqlite3_column_int(stmt, 3);
+        }
+        rec->doi = st_strdup(col_text(stmt, 4));
+        rec->source_url = st_strdup(col_text(stmt, 5));
+        rec->license_info = st_strdup(col_text(stmt, 6));
+        rec->source_type = st_strdup(col_text(stmt, 7));
+        rec->file_format = st_strdup(col_text(stmt, 8));
+        rec->original_filename = st_strdup(col_text(stmt, 9));
+        rec->stored_file_path = st_strdup(col_text(stmt, 10));
+        rec->page_count = sqlite3_column_int(stmt, 11);
+        rec->token_count = (size_t)sqlite3_column_int64(stmt, 12);
+        rec->fingerprint_count = (size_t)sqlite3_column_int64(stmt, 13);
+        const char *full_text = col_text(stmt, 14);
+        size_t full_text_len = (size_t)sqlite3_column_bytes(stmt, 14);
+        const char *spans_json = col_text(stmt, 15);
+        rec->indexed = sqlite3_column_int(stmt, 16) != 0;
+        rec->created_at = st_strdup(col_text(stmt, 17));
+
+        if (rec->indexed && full_text) {
+            StPageSpan *spans = NULL;
+            size_t span_cnt = 0;
+            parse_page_spans_json(spans_json, &spans, &span_cnt);
+            st_tokenize_canonical(full_text, full_text_len, spans, span_cnt, rec->id, false, false, &rec->tokenized);
+            free(spans);
+        }
+        repo->paper_count++;
+    }
+    sqlite3_finalize(stmt);
+
+    /* Load persisted fingerprints per document from SQLite into StInvertedIndex */
+    sqlite3_stmt *fp_stmt = NULL;
+    if (sqlite3_prepare_v2(
+            repo->db,
+            "SELECT fingerprint_hash, token_position FROM fingerprints WHERE doc_id = ?;",
+            -1, &fp_stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        StPaperRecord *rec = &repo->papers[i];
+        if (!rec->indexed) continue;
+
+        sqlite3_reset(fp_stmt);
+        sqlite3_clear_bindings(fp_stmt);
+        sqlite3_bind_text(fp_stmt, 1, rec->id, -1, SQLITE_STATIC);
+
+        size_t cap = rec->fingerprint_count > 16 ? rec->fingerprint_count + 8 : 64;
+        StFingerprint *fps = (StFingerprint *)malloc(cap * sizeof(StFingerprint));
+        size_t cnt = 0;
+        while (sqlite3_step(fp_stmt) == SQLITE_ROW) {
+            if (cnt == cap) {
+                cap *= 2;
+                StFingerprint *g = (StFingerprint *)realloc(fps, cap * sizeof(StFingerprint));
+                if (!g) break;
+                fps = g;
+            }
+            fps[cnt].hash_value = (uint64_t)sqlite3_column_int64(fp_stmt, 0);
+            fps[cnt].position = (size_t)sqlite3_column_int64(fp_stmt, 1);
+            cnt++;
+        }
+        size_t inserted = 0;
+        st_index_insert_document(repo->index, rec->id, fps, cnt, &inserted);
+        free(fps);
+    }
+    sqlite3_finalize(fp_stmt);
+    return 0;
+}
+
+StRepository *st_repo_open(const char *db_path, const char *papers_dir, int k, int w, char *err_buf, size_t err_sz) {
+    if (!db_path || !*db_path) {
+        set_err(err_buf, err_sz, "Database path is required.");
+        return NULL;
+    }
+    ensure_parent_dir(db_path);
+    if (papers_dir && *papers_dir) mkdir_p(papers_dir);
+
+    StRepository *repo = (StRepository *)calloc(1, sizeof(StRepository));
+    if (!repo) return NULL;
+    repo->db_path = st_strdup(db_path);
+    repo->papers_dir = st_strdup(papers_dir ? papers_dir : "data/papers");
+    repo->k = (k > 0) ? k : ST_DEFAULT_K;
+    repo->w = (w > 0) ? w : ST_DEFAULT_W;
+    repo->index = st_index_create(8192);
+    pthread_mutex_init(&repo->lock, NULL);
+
+    if (!repo->index || sqlite3_open(db_path, &repo->db) != SQLITE_OK) {
+        set_err(err_buf, err_sz, repo->db ? sqlite3_errmsg(repo->db) : "Failed opening SQLite database.");
+        st_repo_close(repo);
+        return NULL;
+    }
+
+    if (init_schema(repo->db, err_buf, err_sz) != 0) {
+        st_repo_close(repo);
+        return NULL;
+    }
+
+    if (load_all_from_db(repo) != 0) {
+        set_err(err_buf, err_sz, "Failed loading persisted papers and inverted index from SQLite.");
+        st_repo_close(repo);
+        return NULL;
+    }
+    return repo;
+}
+
+void st_repo_close(StRepository *repo) {
+    if (!repo) return;
+    if (repo->db) sqlite3_close(repo->db);
+    st_index_destroy(repo->index);
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        paper_record_free(&repo->papers[i]);
+    }
+    free(repo->papers);
+    free(repo->db_path);
+    free(repo->papers_dir);
+    pthread_mutex_destroy(&repo->lock);
+    free(repo);
+}
+
+void st_repo_lock(StRepository *repo) {
+    if (repo) pthread_mutex_lock(&repo->lock);
+}
+
+void st_repo_unlock(StRepository *repo) {
+    if (repo) pthread_mutex_unlock(&repo->lock);
+}
+
+const StInvertedIndex *st_repo_get_index(const StRepository *repo) { return repo ? repo->index : NULL; }
+int st_repo_get_k(const StRepository *repo) { return repo ? repo->k : ST_DEFAULT_K; }
+int st_repo_get_w(const StRepository *repo) { return repo ? repo->w : ST_DEFAULT_W; }
+
+const StPaperRecord *st_repo_find_paper(const StRepository *repo, const char *paper_id) {
+    if (!repo || !paper_id) return NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (strcmp(repo->papers[i].id, paper_id) == 0) return &repo->papers[i];
+    }
+    return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_source_url(const StRepository *repo, const char *source_url) {
+    if (!repo || !source_url) return NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (repo->papers[i].source_url && strcmp(repo->papers[i].source_url, source_url) == 0) {
+            return &repo->papers[i];
+        }
+    }
+    return NULL;
+}
+
+const StTokenizedDoc *st_repo_doc_lookup_cb(const char *doc_id, void *ctx) {
+    const StRepository *repo = (const StRepository *)ctx;
+    const StPaperRecord *rec = st_repo_find_paper(repo, doc_id);
+    return (rec && rec->indexed) ? &rec->tokenized : NULL;
+}
+
+const char *st_repo_title_lookup_cb(const char *doc_id, void *ctx) {
+    const StRepository *repo = (const StRepository *)ctx;
+    const StPaperRecord *rec = st_repo_find_paper(repo, doc_id);
+    return rec ? rec->title : doc_id;
+}
+
+static int persist_fingerprints_for_doc(sqlite3 *db, const char *doc_id, const StFingerprint *fps, size_t fp_count, size_t *out_stored) {
+    sqlite3_stmt *del_stmt = NULL;
+    if (sqlite3_prepare_v2(db, "DELETE FROM fingerprints WHERE doc_id = ?;", -1, &del_stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(del_stmt, 1, doc_id, -1, SQLITE_STATIC);
+    sqlite3_step(del_stmt);
+    sqlite3_finalize(del_stmt);
+
+    sqlite3_stmt *ins_stmt = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT INTO fingerprints (fingerprint_hash, doc_id, token_position) VALUES (?, ?, ?);",
+            -1, &ins_stmt, NULL) != SQLITE_OK) {
+        return -1;
+    }
+
+    /* Cap per-doc repeated fingerprints consistently with StInvertedIndex */
+    size_t stored = 0;
+    /* Simple open-addressed per-doc occurrence counter */
+    size_t cap = 64;
+    while (cap < fp_count * 2 + 16) cap <<= 1;
+    uint64_t *keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    unsigned int *cnts = (unsigned int *)calloc(cap, sizeof(unsigned int));
+    unsigned char *used = (unsigned char *)calloc(cap, 1);
+
+    for (size_t i = 0; i < fp_count; i++) {
+        uint64_t h = fps[i].hash_value;
+        size_t slot = (size_t)((h ^ (h >> 30)) & (cap - 1));
+        while (used[slot] && keys[slot] != h) slot = (slot + 1) & (cap - 1);
+        if (!used[slot]) {
+            used[slot] = 1;
+            keys[slot] = h;
+            cnts[slot] = 1;
+        } else {
+            cnts[slot]++;
+        }
+        if (cnts[slot] > ST_MAX_POSTINGS_PER_DOC_FP) continue;
+
+        sqlite3_reset(ins_stmt);
+        sqlite3_bind_int64(ins_stmt, 1, (sqlite3_int64)h);
+        sqlite3_bind_text(ins_stmt, 2, doc_id, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(ins_stmt, 3, (sqlite3_int64)fps[i].position);
+        if (sqlite3_step(ins_stmt) != SQLITE_DONE) {
+            free(keys);
+            free(cnts);
+            free(used);
+            sqlite3_finalize(ins_stmt);
+            return -1;
+        }
+        stored++;
+    }
+
+    free(keys);
+    free(cnts);
+    free(used);
+    sqlite3_finalize(ins_stmt);
+    if (out_stored) *out_stored = stored;
+    return 0;
+}
+
+int st_repo_add_paper(
+    StRepository *repo,
+    const StParsedDoc *parsed,
+    const char *title,
+    const char *authors_csv,
+    int has_year,
+    int year,
+    const char *doi,
+    const char *source_url,
+    const char *license_info,
+    const char *source_type,
+    const char *original_filename,
+    const char *stored_file_path,
+    const char *explicit_id,
+    char *out_paper_id,
+    size_t out_paper_id_sz,
+    char *err_buf,
+    size_t err_sz
+) {
+    if (!repo || !parsed || parsed->page_count == 0) {
+        set_err(err_buf, err_sz, "Invalid paper payload.");
+        return -1;
+    }
+
+    char doc_id[64];
+    if (explicit_id && *explicit_id) {
+        snprintf(doc_id, sizeof(doc_id), "%s", explicit_id);
+    } else {
+        generate_id("paper", doc_id, sizeof(doc_id));
+    }
+
+    StTokenizedDoc tok;
+    if (st_tokenize_parsed_doc(parsed, doc_id, false, false, &tok) != 0 || tok.token_count == 0) {
+        st_tokenized_doc_free(&tok);
+        set_err(err_buf, err_sz, "Reference paper contains no extractable word tokens.");
+        return -1;
+    }
+
+    StKGramHash *kgrams = NULL;
+    size_t kgram_cnt = 0;
+    st_compute_rolling_hashes(tok.tokens, tok.token_count, (size_t)repo->k, true, &kgrams, &kgram_cnt);
+
+    StFingerprint *fps = NULL;
+    size_t fp_cnt = 0;
+    st_winnow(kgrams, kgram_cnt, (size_t)repo->w, &fps, &fp_cnt);
+    free(kgrams);
+
+    const char *clean_title = (title && *title) ? title : (original_filename ? original_filename : "Untitled Reference");
+    const char *clean_source_type = "uploaded_reference";
+    if (source_type && (strcmp(source_type, "arxiv_open_access") == 0 ||
+                        strcmp(source_type, "synthetic_demo") == 0 ||
+                        strcmp(source_type, "uploaded_reference") == 0)) {
+        clean_source_type = source_type;
+    }
+    char *authors_json = authors_csv_to_json(authors_csv);
+    char *spans_json = serialize_page_spans_json(tok.page_spans, tok.page_count);
+    char created_at[40];
+    format_utc_iso8601(created_at, sizeof(created_at));
+
+    pthread_mutex_lock(&repo->lock);
+
+    sqlite3_exec(repo->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
+    sqlite3_stmt *del_p = NULL;
+    sqlite3_prepare_v2(repo->db, "DELETE FROM papers WHERE id = ?;", -1, &del_p, NULL);
+    if (del_p) {
+        sqlite3_bind_text(del_p, 1, doc_id, -1, SQLITE_STATIC);
+        sqlite3_step(del_p);
+        sqlite3_finalize(del_p);
+    }
+
+    const char *ins_sql =
+        "INSERT INTO papers ("
+        " id, title, authors_json, year, doi, source_url, license, source_type,"
+        " file_format, original_filename, stored_file_path, page_count, token_count,"
+        " fingerprint_count, full_text, page_spans_json, indexed, created_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);";
+
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(repo->db, ins_sql, -1, &stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_exec(repo->db, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&repo->lock);
+        free(fps);
+        free(authors_json);
+        free(spans_json);
+        st_tokenized_doc_free(&tok);
+        set_err(err_buf, err_sz, sqlite3_errmsg(repo->db));
+        return -1;
+    }
+
+    sqlite3_bind_text(stmt, 1, doc_id, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 2, clean_title, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 3, authors_json, -1, SQLITE_STATIC);
+    if (has_year && year > 0) sqlite3_bind_int(stmt, 4, year); else sqlite3_bind_null(stmt, 4);
+    if (doi && *doi) sqlite3_bind_text(stmt, 5, doi, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 5);
+    if (source_url && *source_url) sqlite3_bind_text(stmt, 6, source_url, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 6);
+    if (license_info && *license_info) sqlite3_bind_text(stmt, 7, license_info, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 7);
+    sqlite3_bind_text(stmt, 8, clean_source_type, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 9, parsed->file_format, -1, SQLITE_STATIC);
+    if (original_filename && *original_filename) sqlite3_bind_text(stmt, 10, original_filename, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 10);
+    if (stored_file_path && *stored_file_path) sqlite3_bind_text(stmt, 11, stored_file_path, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 11);
+    sqlite3_bind_int(stmt, 12, (int)parsed->page_count);
+    sqlite3_bind_int64(stmt, 13, (sqlite3_int64)tok.token_count);
+    sqlite3_bind_int64(stmt, 14, (sqlite3_int64)fp_cnt);
+    sqlite3_bind_text(stmt, 15, tok.full_text, (int)tok.full_text_len, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 16, spans_json, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 17, created_at, -1, SQLITE_STATIC);
+
+    int step_rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+
+    size_t stored_fps = 0;
+    if (step_rc != SQLITE_DONE || persist_fingerprints_for_doc(repo->db, doc_id, fps, fp_cnt, &stored_fps) != 0) {
+        sqlite3_exec(repo->db, "ROLLBACK;", NULL, NULL, NULL);
+        pthread_mutex_unlock(&repo->lock);
+        free(fps);
+        free(authors_json);
+        free(spans_json);
+        st_tokenized_doc_free(&tok);
+        set_err(err_buf, err_sz, "Failed writing paper and fingerprints to SQLite.");
+        return -1;
+    }
+
+    sqlite3_stmt *upd = NULL;
+    if (sqlite3_prepare_v2(repo->db, "UPDATE papers SET fingerprint_count = ? WHERE id = ?;", -1, &upd, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(upd, 1, (sqlite3_int64)stored_fps);
+        sqlite3_bind_text(upd, 2, doc_id, -1, SQLITE_STATIC);
+        sqlite3_step(upd);
+        sqlite3_finalize(upd);
+    }
+    sqlite3_exec(repo->db, "COMMIT;", NULL, NULL, NULL);
+
+    /* Update in-memory inverted index and cache */
+    size_t mem_inserted = 0;
+    st_index_insert_document(repo->index, doc_id, fps, fp_cnt, &mem_inserted);
+    free(fps);
+
+    /* Replace if already in memory cache, else append */
+    StPaperRecord *target = NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (strcmp(repo->papers[i].id, doc_id) == 0) {
+            paper_record_free(&repo->papers[i]);
+            target = &repo->papers[i];
+            break;
+        }
+    }
+    if (!target) {
+        if (repo->paper_count == repo->paper_cap) {
+            size_t next = (repo->paper_cap == 0) ? 16 : (repo->paper_cap * 2);
+            repo->papers = (StPaperRecord *)realloc(repo->papers, next * sizeof(StPaperRecord));
+            repo->paper_cap = next;
+        }
+        target = &repo->papers[repo->paper_count++];
+        memset(target, 0, sizeof(*target));
+    }
+
+    target->id = st_strdup(doc_id);
+    target->title = st_strdup(clean_title);
+    target->authors_json = authors_json;
+    target->has_year = has_year && year > 0;
+    target->year = year;
+    target->doi = (doi && *doi) ? st_strdup(doi) : NULL;
+    target->source_url = (source_url && *source_url) ? st_strdup(source_url) : NULL;
+    target->license_info = (license_info && *license_info) ? st_strdup(license_info) : NULL;
+    target->source_type = st_strdup(clean_source_type);
+    target->file_format = st_strdup(parsed->file_format);
+    target->original_filename = (original_filename && *original_filename) ? st_strdup(original_filename) : NULL;
+    target->stored_file_path = (stored_file_path && *stored_file_path) ? st_strdup(stored_file_path) : NULL;
+    target->page_count = (int)parsed->page_count;
+    target->token_count = tok.token_count;
+    target->fingerprint_count = mem_inserted;
+    target->indexed = true;
+    target->created_at = st_strdup(created_at);
+    target->tokenized = tok;
+    free(spans_json);
+
+    pthread_mutex_unlock(&repo->lock);
+
+    if (out_paper_id && out_paper_id_sz > 0) {
+        snprintf(out_paper_id, out_paper_id_sz, "%s", doc_id);
+    }
+    return 0;
+}
+
+bool st_repo_remove_paper(StRepository *repo, const char *paper_id) {
+    if (!repo || !paper_id) return false;
+    pthread_mutex_lock(&repo->lock);
+
+    int found = -1;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (strcmp(repo->papers[i].id, paper_id) == 0) {
+            found = (int)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        pthread_mutex_unlock(&repo->lock);
+        return false;
+    }
+
+    sqlite3_exec(repo->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
+    sqlite3_stmt *s1 = NULL;
+    if (sqlite3_prepare_v2(repo->db, "DELETE FROM fingerprints WHERE doc_id = ?;", -1, &s1, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s1, 1, paper_id, -1, SQLITE_STATIC);
+        sqlite3_step(s1);
+        sqlite3_finalize(s1);
+    }
+    sqlite3_stmt *s2 = NULL;
+    if (sqlite3_prepare_v2(repo->db, "DELETE FROM papers WHERE id = ?;", -1, &s2, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s2, 1, paper_id, -1, SQLITE_STATIC);
+        sqlite3_step(s2);
+        sqlite3_finalize(s2);
+    }
+    sqlite3_exec(repo->db, "COMMIT;", NULL, NULL, NULL);
+
+    st_index_remove_document(repo->index, paper_id);
+    paper_record_free(&repo->papers[found]);
+    if ((size_t)found < repo->paper_count - 1) {
+        repo->papers[found] = repo->papers[repo->paper_count - 1];
+    }
+    repo->paper_count--;
+
+    pthread_mutex_unlock(&repo->lock);
+    return true;
+}
+
+int st_repo_rebuild_index(StRepository *repo, size_t *out_docs, size_t *out_postings) {
+    if (!repo) return -1;
+    pthread_mutex_lock(&repo->lock);
+
+    st_index_clear(repo->index);
+    sqlite3_exec(repo->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
+    sqlite3_exec(repo->db, "DELETE FROM fingerprints;", NULL, NULL, NULL);
+
+    size_t total_postings = 0;
+    size_t docs_rebuilt = 0;
+
+    sqlite3_stmt *upd = NULL;
+    sqlite3_prepare_v2(repo->db, "UPDATE papers SET token_count = ?, fingerprint_count = ? WHERE id = ?;", -1, &upd, NULL);
+
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        StPaperRecord *rec = &repo->papers[i];
+        if (!rec->indexed) continue;
+
+        StKGramHash *kgrams = NULL;
+        size_t kcnt = 0;
+        st_compute_rolling_hashes(rec->tokenized.tokens, rec->tokenized.token_count, (size_t)repo->k, true, &kgrams, &kcnt);
+
+        StFingerprint *fps = NULL;
+        size_t fcnt = 0;
+        st_winnow(kgrams, kcnt, (size_t)repo->w, &fps, &fcnt);
+        free(kgrams);
+
+        size_t stored = 0;
+        persist_fingerprints_for_doc(repo->db, rec->id, fps, fcnt, &stored);
+
+        size_t inserted = 0;
+        st_index_insert_document(repo->index, rec->id, fps, fcnt, &inserted);
+        free(fps);
+
+        rec->token_count = rec->tokenized.token_count;
+        rec->fingerprint_count = inserted;
+        if (upd) {
+            sqlite3_reset(upd);
+            sqlite3_bind_int64(upd, 1, (sqlite3_int64)rec->token_count);
+            sqlite3_bind_int64(upd, 2, (sqlite3_int64)inserted);
+            sqlite3_bind_text(upd, 3, rec->id, -1, SQLITE_STATIC);
+            sqlite3_step(upd);
+        }
+        total_postings += inserted;
+        docs_rebuilt++;
+    }
+    if (upd) sqlite3_finalize(upd);
+    sqlite3_exec(repo->db, "COMMIT;", NULL, NULL, NULL);
+
+    pthread_mutex_unlock(&repo->lock);
+    if (out_docs) *out_docs = docs_rebuilt;
+    if (out_postings) *out_postings = total_postings;
+    return 0;
+}
+
+/* --- SSRF-Hardened arXiv Validation & Open-Access Import --- */
+
+static bool is_valid_arxiv_id(const char *s) {
+    if (!s || !*s) return false;
+    size_t len = strlen(s);
+    if (len < 9 || len > 32) return false;
+
+    /* New-style: YYMM.NNNN[N][vN] */
+    if (isdigit((unsigned char)s[0]) && isdigit((unsigned char)s[1]) &&
+        isdigit((unsigned char)s[2]) && isdigit((unsigned char)s[3]) && s[4] == '.') {
+        size_t i = 5;
+        size_t digits = 0;
+        while (i < len && isdigit((unsigned char)s[i])) { i++; digits++; }
+        if (digits < 4 || digits > 5) return false;
+        if (i == len) return true;
+        if (s[i] == 'v' && i + 1 < len) {
+            i++;
+            while (i < len && isdigit((unsigned char)s[i])) i++;
+            return i == len;
+        }
+        return false;
+    }
+
+    /* Old-style: cat/NNNNNNN[vN] */
+    const char *slash = strchr(s, '/');
+    if (slash && slash > s) {
+        for (const char *p = s; p < slash; p++) {
+            if (!(islower((unsigned char)*p) || *p == '-' || *p == '.' || isupper((unsigned char)*p))) {
+                return false;
+            }
+        }
+        const char *num = slash + 1;
+        size_t digits = 0;
+        while (*num && isdigit((unsigned char)*num)) { num++; digits++; }
+        if (digits != 7) return false;
+        if (*num == '\0') return true;
+        if (*num == 'v' && num[1] != '\0') {
+            num++;
+            while (*num && isdigit((unsigned char)*num)) num++;
+            return *num == '\0';
+        }
+    }
+    return false;
+}
+
+int st_validate_arxiv_input(const char *input, char *out_arxiv_id, size_t out_sz, char *err_buf, size_t err_sz) {
+    if (!input || !*input) {
+        set_err(err_buf, err_sz, "Provide an arXiv identifier (e.g., 1706.03762) or https://arxiv.org URL.");
+        return -1;
+    }
+
+    /* Trim whitespace */
+    while (*input && isspace((unsigned char)*input)) input++;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", input);
+    size_t len = strlen(buf);
+    while (len > 0 && isspace((unsigned char)buf[len - 1])) buf[--len] = '\0';
+
+    /* Strip optional "arXiv:" prefix */
+    const char *candidate = buf;
+    if (len > 6 && (buf[0] == 'a' || buf[0] == 'A') && (buf[1] == 'r' || buf[1] == 'R') &&
+        (buf[2] == 'x' || buf[2] == 'X') && (buf[3] == 'i' || buf[3] == 'I') &&
+        (buf[4] == 'v' || buf[4] == 'V') && buf[5] == ':') {
+        candidate = buf + 6;
+        while (*candidate && isspace((unsigned char)*candidate)) candidate++;
+    }
+    if (is_valid_arxiv_id(candidate)) {
+        snprintf(out_arxiv_id, out_sz, "%s", candidate);
+        return 0;
+    }
+
+    /* Must be strictly https://arxiv.org/ or https://export.arxiv.org/ */
+    const char *rest = NULL;
+    if (strncmp(buf, "https://arxiv.org/", 18) == 0) {
+        rest = buf + 18;
+    } else if (strncmp(buf, "https://export.arxiv.org/", 25) == 0) {
+        rest = buf + 25;
+    } else if (strncmp(buf, "http://arxiv.org/", 17) == 0) {
+        rest = buf + 17;
+    } else {
+        set_err(err_buf, err_sz,
+                "Unsupported import host or URL scheme. For SSRF protection, external imports are "
+                "restricted strictly to https://arxiv.org or bare arXiv identifiers.");
+        return -1;
+    }
+
+    if (strncmp(rest, "abs/", 4) == 0) rest += 4;
+    else if (strncmp(rest, "pdf/", 4) == 0) rest += 4;
+    else if (strncmp(rest, "html/", 5) == 0) rest += 5;
+    else {
+        set_err(err_buf, err_sz, "Expected arXiv URL format: https://arxiv.org/abs/<id> or /pdf/<id>.pdf");
+        return -1;
+    }
+
+    char id_buf[64];
+    snprintf(id_buf, sizeof(id_buf), "%s", rest);
+    /* Strip trailing .pdf or query string */
+    char *q = strchr(id_buf, '?');
+    if (q) *q = '\0';
+    size_t ilen = strlen(id_buf);
+    if (ilen > 4 && strcmp(id_buf + ilen - 4, ".pdf") == 0) {
+        id_buf[ilen - 4] = '\0';
+    }
+
+    if (!is_valid_arxiv_id(id_buf)) {
+        set_err(err_buf, err_sz, "Invalid arXiv identifier extracted from URL.");
+        return -1;
+    }
+    snprintf(out_arxiv_id, out_sz, "%s", id_buf);
+    return 0;
+}
+
+/* Securely fetch URL via fork() + execvp() curl (HTTPS only, capped size, no shell). */
+static unsigned char *secure_curl_fetch(const char *url, size_t max_bytes, size_t *out_len, char *err_buf, size_t err_sz) {
+    char tmp_path[] = "/tmp/scholartrace_dl_XXXXXX";
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        set_err(err_buf, err_sz, "Failed creating temporary download file.");
+        return NULL;
+    }
+    close(fd);
+
+    char max_str[32];
+    snprintf(max_str, sizeof(max_str), "%zu", max_bytes);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        unlink(tmp_path);
+        set_err(err_buf, err_sz, "Failed to fork curl subprocess.");
+        return NULL;
+    }
+    if (pid == 0) {
+        char *const argv[] = {
+            "curl",
+            "-fsSL",
+            "--proto", "=https",
+            "--proto-redir", "=https",
+            "--max-time", "40",
+            "--max-filesize", max_str,
+            "-A", "ScholarTrace-C17/2.0 (Academic DSA Project)",
+            "-o", tmp_path,
+            (char *)url,
+            NULL
+        };
+        execvp("curl", argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        unlink(tmp_path);
+        set_err(err_buf, err_sz,
+                "Failed to download from arXiv. Check network connectivity or upload the PDF locally.");
+        return NULL;
+    }
+
+    FILE *fp = fopen(tmp_path, "rb");
+    if (!fp) {
+        unlink(tmp_path);
+        set_err(err_buf, err_sz, "Failed reading downloaded arXiv payload.");
+        return NULL;
+    }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    rewind(fp);
+    if (sz <= 0 || (size_t)sz > max_bytes) {
+        fclose(fp);
+        unlink(tmp_path);
+        set_err(err_buf, err_sz, "Downloaded arXiv payload was empty or exceeded size limit.");
+        return NULL;
+    }
+    unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1);
+    size_t nr = buf ? fread(buf, 1, (size_t)sz, fp) : 0;
+    fclose(fp);
+    unlink(tmp_path);
+    if (!buf) return NULL;
+    buf[nr] = '\0';
+    *out_len = nr;
+    return buf;
+}
+
+static char *extract_xml_tag_text(const char *haystack, const char *open_tag, const char *close_tag) {
+    const char *s = strstr(haystack, open_tag);
+    if (!s) return NULL;
+    s += strlen(open_tag);
+    const char *e = strstr(s, close_tag);
+    if (!e || e <= s) return NULL;
+
+    size_t len = (size_t)(e - s);
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    size_t w = 0;
+    bool prev_ws = true;
+    for (size_t i = 0; i < len; i++) {
+        if (isspace((unsigned char)s[i])) {
+            if (!prev_ws) { out[w++] = ' '; prev_ws = true; }
+        } else {
+            out[w++] = s[i];
+            prev_ws = false;
+        }
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+    return out;
+}
+
+int st_repo_import_arxiv(
+    StRepository *repo,
+    const char *identifier_or_url,
+    char *out_paper_id,
+    size_t out_paper_id_sz,
+    char *err_buf,
+    size_t err_sz
+) {
+    char arxiv_id[64];
+    if (st_validate_arxiv_input(identifier_or_url, arxiv_id, sizeof(arxiv_id), err_buf, err_sz) != 0) {
+        return -1;
+    }
+
+    char abs_url[160];
+    snprintf(abs_url, sizeof(abs_url), "https://arxiv.org/abs/%s", arxiv_id);
+
+    pthread_mutex_lock(&repo->lock);
+    const StPaperRecord *existing = st_repo_find_by_source_url(repo, abs_url);
+    if (existing) {
+        if (out_paper_id && out_paper_id_sz > 0) snprintf(out_paper_id, out_paper_id_sz, "%s", existing->id);
+        pthread_mutex_unlock(&repo->lock);
+        return 0;
+    }
+    pthread_mutex_unlock(&repo->lock);
+
+    char api_url[192];
+    char pdf_url[160];
+    snprintf(api_url, sizeof(api_url), "https://export.arxiv.org/api/query?id_list=%s", arxiv_id);
+    snprintf(pdf_url, sizeof(pdf_url), "https://arxiv.org/pdf/%s.pdf", arxiv_id);
+
+    size_t meta_len = 0;
+    unsigned char *meta_xml = secure_curl_fetch(api_url, 2U * 1024U * 1024U, &meta_len, err_buf, err_sz);
+    if (!meta_xml) return -1;
+
+    const char *entry = strstr((const char *)meta_xml, "<entry>");
+    if (!entry) {
+        free(meta_xml);
+        set_err(err_buf, err_sz, "arXiv metadata entry not found.");
+        return -1;
+    }
+
+    char *title = extract_xml_tag_text(entry, "<title>", "</title>");
+    char *published = extract_xml_tag_text(entry, "<published>", "</published>");
+    char *doi = extract_xml_tag_text(entry, "<arxiv:doi", "</arxiv:doi>");
+    if (doi) {
+        char *gt = strchr(doi, '>');
+        if (gt) {
+            char *clean_doi = st_strdup(gt + 1);
+            free(doi);
+            doi = clean_doi;
+        }
+    }
+
+    /* Collect all <author><name>...</name></author> */
+    char authors_csv[2048];
+    authors_csv[0] = '\0';
+    const char *cur = entry;
+    while ((cur = strstr(cur, "<author>")) != NULL) {
+        const char *aend = strstr(cur, "</author>");
+        if (!aend) break;
+        char *name = extract_xml_tag_text(cur, "<name>", "</name>");
+        if (name && *name) {
+            if (authors_csv[0] != '\0') strncat(authors_csv, ", ", sizeof(authors_csv) - strlen(authors_csv) - 1);
+            strncat(authors_csv, name, sizeof(authors_csv) - strlen(authors_csv) - 1);
+        }
+        free(name);
+        cur = aend + 9;
+    }
+    free(meta_xml);
+
+    if (!title || !*title || strcmp(title, "Error") == 0) {
+        free(title);
+        free(published);
+        free(doi);
+        set_err(err_buf, err_sz, "arXiv returned invalid paper metadata.");
+        return -1;
+    }
+
+    int year = 0, has_year = 0;
+    if (published && strlen(published) >= 4) {
+        year = atoi(published);
+        if (year >= 1900 && year <= 2100) has_year = 1;
+    }
+    free(published);
+
+    /* Download FULL-TEXT PDF (never substitute abstract) */
+    size_t pdf_len = 0;
+    unsigned char *pdf_bytes = secure_curl_fetch(pdf_url, ST_MAX_FILE_SIZE_BYTES, &pdf_len, err_buf, err_sz);
+    if (!pdf_bytes) {
+        free(title);
+        free(doi);
+        return -1;
+    }
+
+    char safe_pdf[128];
+    snprintf(safe_pdf, sizeof(safe_pdf), "arxiv_%s.pdf", arxiv_id);
+    for (char *p = safe_pdf; *p; p++) {
+        if (*p == '/') *p = '_';
+    }
+
+    StParsedDoc parsed;
+    if (st_parse_uploaded_bytes(safe_pdf, pdf_bytes, pdf_len, &parsed, err_buf, err_sz) != 0) {
+        free(pdf_bytes);
+        free(title);
+        free(doi);
+        return -1;
+    }
+
+    /* Persist PDF to papers_dir */
+    char stored_path[512];
+    snprintf(stored_path, sizeof(stored_path), "%s/%s", repo->papers_dir, safe_pdf);
+    FILE *out_fp = fopen(stored_path, "wb");
+    if (out_fp) {
+        fwrite(pdf_bytes, 1, pdf_len, out_fp);
+        fclose(out_fp);
+    }
+    free(pdf_bytes);
+
+    int rc = st_repo_add_paper(
+        repo,
+        &parsed,
+        title,
+        authors_csv,
+        has_year,
+        year,
+        doi,
+        abs_url,
+        "arXiv Open Access (see source URL for per-paper license)",
+        "arxiv_open_access",
+        safe_pdf,
+        stored_path,
+        NULL,
+        out_paper_id,
+        out_paper_id_sz,
+        err_buf,
+        err_sz
+    );
+
+    st_parsed_doc_free(&parsed);
+    free(title);
+    free(doi);
+    return rc;
+}
+
+cJSON *st_repo_paper_to_json(const StPaperRecord *rec) {
+    if (!rec) return NULL;
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddStringToObject(obj, "id", rec->id);
+    cJSON_AddStringToObject(obj, "title", rec->title);
+    cJSON *authors = cJSON_Parse(rec->authors_json ? rec->authors_json : "[]");
+    cJSON_AddItemToObject(obj, "authors", authors ? authors : cJSON_CreateArray());
+    if (rec->has_year) cJSON_AddNumberToObject(obj, "year", rec->year);
+    else cJSON_AddNullToObject(obj, "year");
+    if (rec->doi) cJSON_AddStringToObject(obj, "doi", rec->doi);
+    else cJSON_AddNullToObject(obj, "doi");
+    if (rec->source_url) cJSON_AddStringToObject(obj, "source_url", rec->source_url);
+    else cJSON_AddNullToObject(obj, "source_url");
+    if (rec->license_info) cJSON_AddStringToObject(obj, "license", rec->license_info);
+    else cJSON_AddNullToObject(obj, "license");
+    cJSON_AddStringToObject(obj, "source_type", rec->source_type ? rec->source_type : "uploaded_reference");
+    cJSON_AddStringToObject(obj, "file_format", rec->file_format ? rec->file_format : "txt");
+    if (rec->original_filename) cJSON_AddStringToObject(obj, "original_filename", rec->original_filename);
+    else cJSON_AddNullToObject(obj, "original_filename");
+    cJSON_AddNumberToObject(obj, "page_count", rec->page_count);
+    cJSON_AddNumberToObject(obj, "token_count", (double)rec->token_count);
+    cJSON_AddNumberToObject(obj, "fingerprint_count", (double)rec->fingerprint_count);
+    cJSON_AddBoolToObject(obj, "indexed", rec->indexed);
+    cJSON_AddStringToObject(obj, "created_at", rec->created_at ? rec->created_at : "");
+    return obj;
+}
+
+static bool contains_icase(const char *hay, const char *needle) {
+    if (!hay || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+cJSON *st_repo_list_papers_json(StRepository *repo, const char *search) {
+    pthread_mutex_lock(&repo->lock);
+    cJSON *root = cJSON_CreateObject();
+    cJSON *arr = cJSON_CreateArray();
+    size_t matched = 0;
+
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        const StPaperRecord *rec = &repo->papers[i];
+        if (search && *search) {
+            char ybuf[16];
+            ybuf[0] = '\0';
+            if (rec->has_year) snprintf(ybuf, sizeof(ybuf), "%d", rec->year);
+            bool ok = contains_icase(rec->title, search) ||
+                      contains_icase(rec->authors_json, search) ||
+                      contains_icase(rec->doi, search) ||
+                      contains_icase(rec->source_type, search) ||
+                      (ybuf[0] && strstr(ybuf, search) != NULL);
+            if (!ok) continue;
+        }
+        cJSON_AddItemToArray(arr, st_repo_paper_to_json(rec));
+        matched++;
+    }
+    cJSON_AddNumberToObject(root, "total", (double)matched);
+    cJSON_AddItemToObject(root, "papers", arr);
+    pthread_mutex_unlock(&repo->lock);
+    return root;
+}
+
+int st_repo_get_stats(StRepository *repo, StRepoStats *out_stats) {
+    if (!repo || !out_stats) return -1;
+    memset(out_stats, 0, sizeof(*out_stats));
+
+    pthread_mutex_lock(&repo->lock);
+    out_stats->total_papers = repo->paper_count;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        const StPaperRecord *rec = &repo->papers[i];
+        out_stats->total_tokens_indexed += rec->token_count;
+        if (rec->source_type && strcmp(rec->source_type, "arxiv_open_access") == 0) {
+            out_stats->real_academic_papers++;
+        } else if (rec->source_type && strcmp(rec->source_type, "synthetic_demo") == 0) {
+            out_stats->synthetic_demo_papers++;
+        } else {
+            out_stats->uploaded_references++;
+        }
+    }
+    out_stats->unique_fingerprints = st_index_unique_fingerprint_count(repo->index);
+    out_stats->total_fingerprint_postings = st_index_total_posting_count(repo->index);
+    out_stats->default_k = repo->k;
+    out_stats->default_w = repo->w;
+    out_stats->default_min_passage_length = ST_DEFAULT_MIN_PASSAGE_LEN;
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(repo->db, "SELECT COUNT(*) FROM reports;", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            out_stats->saved_reports_count = (size_t)sqlite3_column_int64(stmt, 0);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return 0;
+}
+
+cJSON *st_repo_stats_to_json(const StRepoStats *stats) {
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_AddNumberToObject(obj, "total_papers", (double)stats->total_papers);
+    cJSON_AddNumberToObject(obj, "real_academic_papers", (double)stats->real_academic_papers);
+    cJSON_AddNumberToObject(obj, "uploaded_references", (double)stats->uploaded_references);
+    cJSON_AddNumberToObject(obj, "synthetic_demo_papers", (double)stats->synthetic_demo_papers);
+    cJSON_AddNumberToObject(obj, "total_tokens_indexed", (double)stats->total_tokens_indexed);
+    cJSON_AddNumberToObject(obj, "unique_fingerprints", (double)stats->unique_fingerprints);
+    cJSON_AddNumberToObject(obj, "total_fingerprint_postings", (double)stats->total_fingerprint_postings);
+    cJSON_AddNumberToObject(obj, "saved_reports_count", (double)stats->saved_reports_count);
+    cJSON_AddNumberToObject(obj, "default_k", stats->default_k);
+    cJSON_AddNumberToObject(obj, "default_w", stats->default_w);
+    cJSON_AddNumberToObject(obj, "default_min_passage_length", stats->default_min_passage_length);
+    return obj;
+}
+
+int st_repo_save_report(
+    StRepository *repo,
+    const char *report_id,
+    const char *submission_title,
+    const char *submission_format,
+    double overall_sim,
+    double exact_sim,
+    double add_approx_sim,
+    size_t source_count,
+    const char *created_at,
+    const char *report_json
+) {
+    if (!repo || !report_id || !report_json) return -1;
+    pthread_mutex_lock(&repo->lock);
+    const char *sql =
+        "INSERT OR REPLACE INTO reports ("
+        " id, submission_title, submission_format, overall_similarity, exact_similarity,"
+        " additional_approx_similarity, source_count, created_at, report_json"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);";
+    sqlite3_stmt *stmt = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(repo->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, report_id, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, submission_title ? submission_title : "Submission", -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, submission_format ? submission_format : "text", -1, SQLITE_STATIC);
+        sqlite3_bind_double(stmt, 4, overall_sim);
+        sqlite3_bind_double(stmt, 5, exact_sim);
+        sqlite3_bind_double(stmt, 6, add_approx_sim);
+        sqlite3_bind_int64(stmt, 7, (sqlite3_int64)source_count);
+        sqlite3_bind_text(stmt, 8, created_at, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 9, report_json, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return rc;
+}
+
+char *st_repo_get_report_json(StRepository *repo, const char *report_id) {
+    if (!repo || !report_id) return NULL;
+    pthread_mutex_lock(&repo->lock);
+    char *result = NULL;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(repo->db, "SELECT report_json FROM reports WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, report_id, -1, SQLITE_STATIC);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *txt = col_text(stmt, 0);
+            if (txt) result = st_strdup(txt);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return result;
+}
+
+cJSON *st_repo_list_recent_reports_json(StRepository *repo, int limit) {
+    pthread_mutex_lock(&repo->lock);
+    cJSON *arr = cJSON_CreateArray();
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT id, submission_title, submission_format, overall_similarity, exact_similarity,"
+        " additional_approx_similarity, source_count, created_at "
+        "FROM reports ORDER BY created_at DESC LIMIT ?;";
+    if (sqlite3_prepare_v2(repo->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(stmt, 1, limit > 0 ? limit : 15);
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "id", col_text(stmt, 0));
+            cJSON_AddStringToObject(o, "submission_title", col_text(stmt, 1));
+            cJSON_AddStringToObject(o, "submission_format", col_text(stmt, 2));
+            cJSON_AddNumberToObject(o, "overall_similarity", sqlite3_column_double(stmt, 3));
+            cJSON_AddNumberToObject(o, "exact_similarity", sqlite3_column_double(stmt, 4));
+            cJSON_AddNumberToObject(o, "additional_approx_similarity", sqlite3_column_double(stmt, 5));
+            cJSON_AddNumberToObject(o, "source_count", sqlite3_column_int(stmt, 6));
+            cJSON_AddStringToObject(o, "created_at", col_text(stmt, 7));
+            cJSON_AddItemToArray(arr, o);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return arr;
+}
+
+StInvertedIndex *st_repo_build_transient_index(StRepository *repo, int k, int w) {
+    if (!repo) return NULL;
+    StInvertedIndex *tmp = st_index_create(4096);
+    if (!tmp) return NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        const StPaperRecord *rec = &repo->papers[i];
+        if (!rec->indexed) continue;
+        StKGramHash *kgrams = NULL;
+        size_t kcnt = 0;
+        st_compute_rolling_hashes(rec->tokenized.tokens, rec->tokenized.token_count, (size_t)k, true, &kgrams, &kcnt);
+        StFingerprint *fps = NULL;
+        size_t fcnt = 0;
+        st_winnow(kgrams, kcnt, (size_t)w, &fps, &fcnt);
+        free(kgrams);
+        st_index_insert_document(tmp, rec->id, fps, fcnt, NULL);
+        free(fps);
+    }
+    return tmp;
+}

@@ -1,26 +1,20 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-backend/.venv/
-.venv/
-venv/
-ENV/
-.pytest_cache/
-.coverage
-htmlcov/
+# Compiled C build artifacts
+build/
+*.o
+*.a
+*.out
+scholartrace
 
-# Node / Frontend
+# Local toolchain binaries
+.tools/
+
+# Node / Frontend build dependencies (compiled static bundle lives in web/)
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
 
-# Generated databases, uploaded submissions, and local runtime artifacts
+# Generated databases, uploaded submissions, and downloaded PDFs
 *.db
 *.sqlite
 *.sqlite3
@@ -37,12 +31,8 @@ data/papers/*.txt
 # Secrets & environment
 .env
 .env.local
-.env.*.local
 *.pem
 *.key
-
-# Local toolchain binaries
-.tools/
 
 # OS / Editor
 .DS_Store

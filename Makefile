@@ -1,0 +1,80 @@
+CC ?= gcc
+CFLAGS_STRICT = -std=c17 -O2 -Wall -Wextra -Wpedantic -Iinclude -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz
+CFLAGS_3P = -O2 -w -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz \
+            -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
+            -DNO_SSL -DNO_CGI -DUSE_STACK_SIZE=102400
+LDFLAGS = -pthread -lm -ldl
+
+BUILD_DIR = build
+
+DSA_SRCS = \
+	src/tokenizer.c \
+	src/rolling_hash.c \
+	src/winnowing.c \
+	src/merge_sort.c \
+	src/intervals.c \
+	src/inverted_index.c \
+	src/passage_matcher.c \
+	src/lcs.c \
+	src/similarity.c
+
+SERVICE_SRCS = \
+	src/doc_parser.c \
+	src/repository.c \
+	src/report.c \
+	src/http_server.c
+
+TP_SRCS = \
+	third_party/sqlite/sqlite3.c \
+	third_party/cjson/cJSON.c \
+	third_party/civetweb/civetweb.c \
+	third_party/miniz/miniz.c
+
+DSA_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(DSA_SRCS))
+SERVICE_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SERVICE_SRCS))
+TP_OBJS = $(BUILD_DIR)/sqlite3.o $(BUILD_DIR)/cJSON.o $(BUILD_DIR)/civetweb.o $(BUILD_DIR)/miniz.o
+MAIN_OBJ = $(BUILD_DIR)/main.o
+
+TARGET = scholartrace
+TEST_BIN = $(BUILD_DIR)/test_scholartrace
+BENCH_BIN = $(BUILD_DIR)/benchmark_c
+
+.PHONY: all test bench clean
+
+all: $(TARGET)
+
+$(BUILD_DIR):
+	mkdir -p $(BUILD_DIR)
+
+$(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_STRICT) -c $< -o $@
+
+$(BUILD_DIR)/sqlite3.o: third_party/sqlite/sqlite3.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_3P) -c $< -o $@
+
+$(BUILD_DIR)/cJSON.o: third_party/cjson/cJSON.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_3P) -c $< -o $@
+
+$(BUILD_DIR)/civetweb.o: third_party/civetweb/civetweb.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_3P) -c $< -o $@
+
+$(BUILD_DIR)/miniz.o: third_party/miniz/miniz.c | $(BUILD_DIR)
+	$(CC) $(CFLAGS_3P) -c $< -o $@
+
+$(TARGET): $(DSA_OBJS) $(SERVICE_OBJS) $(MAIN_OBJ) $(TP_OBJS)
+	$(CC) $(DSA_OBJS) $(SERVICE_OBJS) $(MAIN_OBJ) $(TP_OBJS) $(LDFLAGS) -o $@
+
+$(TEST_BIN): tests/test_scholartrace.c $(DSA_OBJS) $(SERVICE_OBJS) $(TP_OBJS) | $(BUILD_DIR)
+	$(CC) $(CFLAGS_STRICT) tests/test_scholartrace.c $(DSA_OBJS) $(SERVICE_OBJS) $(TP_OBJS) $(LDFLAGS) -o $@
+
+$(BENCH_BIN): bench/benchmark_c.c $(DSA_OBJS) $(BUILD_DIR)/cJSON.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS_STRICT) bench/benchmark_c.c $(DSA_OBJS) $(BUILD_DIR)/cJSON.o $(LDFLAGS) -o $@
+
+test: $(TEST_BIN)
+	./$(TEST_BIN)
+
+bench: $(BENCH_BIN)
+	./$(BENCH_BIN)
+
+clean:
+	rm -rf $(BUILD_DIR) $(TARGET)

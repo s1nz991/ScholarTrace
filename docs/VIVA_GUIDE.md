@@ -1,116 +1,73 @@
-# ScholarTrace — DSA Viva Examination Guide (22 Q&A)
+# ScholarTrace — ISO C17 DSA Viva Examination Guide (22 Q&A)
 
-Prepared for the Data Structures and Algorithms semester evaluation and live lab demonstration.
-
----
-
-### Q1. How is ScholarTrace related to JPlag, and what makes it an independent system?
-**Answer:** JPlag is an open-source plagiarism detector built primarily for programming source code (parsing AST/language tokens and running Greedy String Tiling). ScholarTrace uses JPlag purely as a conceptual reference for token-based similarity detection and side-by-side reporting, but is implemented completely from scratch in Python and React for **natural-language academic papers** (PDF/DOCX/TXT) with its own independent Git history, tokenizer, Rabin–Karp rolling hash, monotonic-deque Winnowing, SQLite-backed inverted index, diagonal anchor extension, bounded LCS, interval merging, and Merge Sort ranking.
+Prepared for the university Data Structures and Algorithms evaluation and live C17 demonstration.
 
 ---
 
-### Q2. Why do we preserve stop words during tokenization instead of removing them like a search engine?
-**Answer:** Removing stop words ("the", "of", "in", "is") collapses token positions and creates artificial adjacencies that never existed in the original prose. That distorts k-gram boundaries, produces misleading character highlight offsets, and can cause unrelated sentences to match falsely. Preserving stop words keeps exact positional correspondence (`char_start`, `char_end`, `page`) intact.
+### Q1. How is ScholarTrace related to JPlag, and what makes this a genuine C17 project?
+**Answer:** JPlag is a Java-based source-code plagiarism detector. ScholarTrace references JPlag solely for high-level algorithmic concepts (token-based matching and side-by-side reporting) and implements the entire natural-language academic detection engine, custom DSA structures, native SQLite repository, standalone CLI, and embedded HTTP server from scratch in **ISO C17** (`-std=c17 -O2 -Wall -Wextra -Wpedantic`), with zero JPlag code and zero Python/Node runtime dependencies.
 
----
+### Q2. Why do we preserve stop words during tokenization instead of removing them?
+**Answer:** Removing stop words ("the", "of", "in", "is") collapses token positions, breaks true k-gram adjacency, and distorts character highlight offsets. Preserving stop words keeps exact `(char_start, char_end, page)` correspondence intact.
 
-### Q3. How does your tokenizer handle PDF hyphenated line breaks versus inline compound hyphens?
-**Answer:** In `tokenizer.py`, line-break hyphenations such as `algo-\nrithm` are matched as a single regex token and joined into `algorithm` while retaining the full span `[char_start, char_end)` in the original text for highlighting. Inline hyphens like `self-attention` split into separate tokens (`self`, `attention`) so `self-attention` and `self attention` normalize identically.
+### Q3. How does `src/tokenizer.c` handle PDF artifacts like line-break hyphens and UTF-8 ligatures?
+**Answer:** `tokenizer.c` detects `-` followed by optional spaces and `\n` before a word character (e.g., `representa-\ntion`), joining it into `representation` while keeping the original byte span intact for highlighting. Inline hyphens (`interval-merging`) split into separate tokens (`interval`, `merging`). UTF-8 ligatures (`U+FB00..U+FB06`, e.g., `ﬁ`, `ﬂ`) are decoded directly at the byte level into ASCII (`fi`, `fl`) — verified live on *Adam* (`efﬁcient` → `efficient`, `ﬁrst-order` → `first order`).
 
----
+### Q4. Why did you implement `st_mulmod61` in `src/rolling_hash.c` instead of just writing `(a * b) % MOD`?
+**Answer:** Our modulus is the 61-bit Mersenne prime $M = 2^{61} - 1$. Multiplying two 61-bit `uint64_t` values overflows 64-bit unsigned arithmetic (`2^122`), and `__uint128_t` is a non-standard GCC extension that triggers `-Wpedantic` warnings. `st_mulmod61()` splits each 61-bit operand into 31-bit/30-bit halves and reduces using $2^{61} \equiv 1 \pmod M$, achieving exact overflow-free modular multiplication in 100% portable ISO C17 with zero division instructions.
 
-### Q4. Why must we NOT use Python's built-in `hash()` for document fingerprints?
-**Answer:** Since Python 3.3, `PYTHONHASHSEED` randomizes `hash()` across every process restart for security against hash-flooding attacks. Fingerprints stored in SQLite during one run would not match fingerprints computed after a server restart. Our `deterministic_word_hash()` and polynomial rolling hash produce identical 61-bit integers across runs, machines, and restarts.
-
----
-
-### Q5. Explain the mathematical formula behind O(1) Rabin–Karp rolling hash updates.
-**Answer:** For k-gram $(w_0, w_1, \dots, w_{k-1})$ with word hashes $h_i$, base $B = 1{,}000{,}003$, and Mersenne prime modulus $M = 2^{61} - 1$:
-$$H_0 = \left(\sum_{j=0}^{k-1} h_j B^{k-1-j}\right) \bmod M$$
-Precomputing $\text{high\_pow} = B^{k-1} \bmod M$, shifting the window one token right takes constant $O(1)$ operations:
+### Q5. Explain the O(1) Rabin–Karp polynomial rolling hash update.
+**Answer:** Given word hashes $h_i$, base $B = 1{,}000{,}003$, $M = 2^{61} - 1$, and precomputed $\text{high\_pow} = B^{k-1} \bmod M$:
 $$H_{i+1} = \left((H_i - h_i \cdot \text{high\_pow}) \cdot B + h_{i+k}\right) \bmod M$$
+After $O(k)$ initial window computation, every subsequent k-gram updates in $O(1)$ modular operations. `test_18` proves exact equivalence to $O(k)$ direct recomputation across $k \in \{3, 5, 8\}$.
 
----
+### Q6. Why must fingerprints be deterministic rather than using memory addresses or randomized hashes?
+**Answer:** Fingerprints are persisted in SQLite (`fingerprints.fingerprint_hash`) and recovered across process restarts. Deterministic polynomial hashing guarantees identical 61-bit integers across restarts and machines, fitting safely in SQLite's signed 64-bit `INTEGER`.
 
-### Q6. Why did you choose $M = 2^{61} - 1$ as the rolling hash modulus?
-**Answer:** $2^{61} - 1$ (`2305843009213693951`) is a Mersenne prime. Being prime improves hash uniformity, being 61 bits makes accidental collisions astronomically rare ($\sim 2^{-61}$ per pair), and being $< 2^{63} - 1$ guarantees it fits cleanly inside SQLite's signed 64-bit `INTEGER` column without overflow.
+### Q7. How does ScholarTrace prevent false positives from hash collisions?
+**Answer:** Fingerprint matches are treated strictly as candidate anchors. `st_verify_kgram_match()` explicitly compares all $k$ normalized token strings (`strcmp`) before extending any anchor; mismatched candidates increment `rejected_collisions` and are discarded (`test_11`).
 
----
+### Q8. What is the mathematical guarantee of the Winnowing algorithm?
+**Answer:** For k-gram length $k = 5$ and window size $w = 4$, any exact matching substring of length $\ge k + w - 1 = 8$ words contains at least one complete window of $w$ shared k-grams and is therefore guaranteed to emit at least one shared fingerprint in both documents.
 
-### Q7. Can two different k-grams still produce the same rolling hash? How does ScholarTrace handle collisions?
-**Answer:** Yes — by the Pigeonhole Principle, any fixed-width hash can collide. ScholarTrace treats matching fingerprints strictly as *candidate anchors*. Before extending any anchor, `verify_kgram_match()` compares all $k$ normalized tokens explicitly. Any mismatch increments `rejected_collisions` and is discarded. This is directly verified by automated Test #11.
+### Q9. How is the monotonic deque implemented in `src/winnowing.c`?
+**Answer:** `StIndexDeque` is a custom fixed-capacity circular buffer (`buf`, `capacity`, `head`, `size`) with $O(1)$ front/back operations. Maintaining indices in strictly increasing hash order ensures each of the $N$ k-gram indices is pushed once and popped at most once, guaranteeing strict $O(N)$ runtime and $O(w)$ auxiliary space.
 
----
+### Q10. How does Winnowing break ties between equal minimum hashes?
+**Answer:** When pushing index `abs_i`, we pop from the back while `kgrams[deque_back].hash_value >= cur_hash` (using `>=`). Equal older minimums on the left are evicted, so `deque_front` always points to the **rightmost minimum**. `test_17` validates this against a brute-force $O(n \cdot w)$ reference across tie-heavy and random sequences.
 
-### Q8. What is the guarantee theorem of the Winnowing algorithm?
-**Answer:** Schleimer, Wilkerson, and Aiken (2003) proved that for k-gram size $k$ and window size $w$, every exact matching substring of length at least $t = k + w - 1$ tokens is **guaranteed** to contain at least one full window of $w$ identical k-grams, and therefore must select at least one identical fingerprint in both documents. With our defaults $k = 5, w = 4$, any exact copy of length $\ge 8$ words is guaranteed to be detected.
+### Q11. How is the custom hash table in `src/inverted_index.c` structured?
+**Answer:** `StInvertedIndex` uses separate chaining over a power-of-two bucket array with SplitMix64 hash mixing (`hash_to_bucket`) and automatic $2\times$ rehashing whenever load factor reaches $0.75$. Each bucket stores `(uint64_t hash_value, StPosting *postings)` where each posting holds `(doc_id, token_position)`.
 
----
+### Q12. How does `st_index_remove_document()` avoid scanning the entire inverted index?
+**Answer:** `StInvertedIndex` maintains a per-document reverse registry `StDocEntry` holding each document's unique fingerprint hashes. Removing a document visits only the buckets corresponding to that document's fingerprints in $O(F_{\text{doc}} \cdot \bar{p})$ time.
 
-### Q9. How does a monotonic deque achieve O(n) time for Winnowing?
-**Answer:** Naive sliding-window minimum takes $O(n \cdot w)$ time. Our monotonic deque stores candidate indices with strictly increasing hash values from front to back. When processing index $i$: (1) pop indices from the back whose hash is $\ge \text{hash}[i]$, (2) push $i$ to the back, (3) pop from the front if the front index fell outside $[i - w + 1, i]$. Each of the $n$ indices is pushed once and popped at most once, giving $O(2n) = O(n)$ total time.
+### Q13. How does the inverted index handle repetitive text and boilerplate without candidate blowup?
+**Answer:** A local open-addressed counter map `StLocalFpCounter` caps repeated occurrences of the same fingerprint within a single document/query at `25`. During lookup, fingerprints exceeding `1000` total postings or appearing in $>85\%$ of documents (when $D \ge 10$) are skipped and counted in `filtered_noisy_fingerprints`.
 
----
+### Q14. What speedup did the C17 inverted index achieve over brute-force scanning?
+**Answer:** On the 40-document synthetic benchmark (`24,000` tokens), the C17 brute-force pairwise baseline averaged **52.920 ms/query** while the C17 inverted index averaged **0.066 ms/query** (examining an average of 1.67 candidate documents) — a measured **805.47× speedup** with `12/12` exact-interval agreement.
 
-### Q10. How do you handle ties when two hashes in a Winnowing window share the same minimum value?
-**Answer:** We pop from the back while `hash[dq[-1]] >= current_hash` (using `>=`, not `>`). When an equal minimum arrives on the right, the older leftmost copy is evicted and the newer rightmost index survives. Thus `dq[0]` always holds the **rightmost minimum**, matching the standard Winnowing specification. We also deduplicate consecutive windows selecting the same position via `last_selected_pos`.
+### Q15. Why sort verified anchors by diagonal $d = \text{query\_pos} - \text{source\_pos}$?
+**Answer:** All anchors belonging to the same contiguous exact match share the same diagonal $d$. Sorting by `(q - s, q)` using `st_merge_sort` lets `st_match_exact_passages_for_source()` extend the first anchor bidirectionally and skip all subsequent anchors on that diagonal with `q < current_diag_end` in $O(1)$.
 
----
+### Q16. How is bounded token-level LCS implemented in `src/lcs.c`, and why is it bounded?
+**Answer:** Full-paper LCS is $O(N \cdot M)$ (tens of millions of cells for 10,000-word papers). `lcs.c` clusters monotonically consistent verified anchors into bounded windows of at most $W = 120$ tokens (max 20 windows per candidate source), allocates a flat 2D `uint32_t dp[(len_a+1)*(len_b+1)]` table ($\le 14{,}400$ cells), runs bottom-up DP + explicit traceback, and splits across gaps $>6$ tokens so stray common words never stretch a match.
 
-### Q11. What is the expected fingerprint density of Winnowing with $w = 4$?
-**Answer:** Under uniform random hashes, the expected density is $d = \frac{2}{w + 1}$. For $w = 4$, $d = \frac{2}{5} = 40\%$, meaning ~2.5× fewer fingerprints are stored than indexing every k-gram. Our benchmark measured 9,480 fingerprints across 24,000 tokens (~39.5% density), matching theory closely.
+### Q17. How do you guarantee LCS never inflates similarity with unmatched words inside a modified span?
+**Answer:** Traceback produces exact aligned query token indices (`aligned_query_positions`). In `intervals.c`, the coverage mask marks exact intervals as `1` and marks only previously uncovered aligned LCS positions as `2`. Unaligned tokens inside a modified window are never counted.
 
----
+### Q18. Why is interval merging required for global similarity?
+**Answer:** When multiple reference papers contain overlapping passages (or a submission repeats text), summing per-source counts double-counts query tokens and can exceed 100%. `st_merge_intervals()` sorts query spans via `st_merge_sort` and merges overlapping spans into disjoint unions, guaranteeing $0\% \le \text{overall similarity} \le 100\%$.
 
-### Q12. Why use an inverted index instead of comparing the query against every paper in SQLite?
-**Answer:** Comparing against every paper scales linearly with corpus size $D$ ($\Omega(D \cdot N \cdot L)$). An inverted hash table (`fingerprint -> [(doc_id, pos)]`) performs $O(1)$ average lookups per query fingerprint and touches only candidate papers sharing at least one fingerprint. In our 40-paper benchmark, this reduced average query time from 285.38 ms to 2.39 ms (**119.49× speedup**).
+### Q19. Why implement top-down Merge Sort explicitly (`src/merge_sort.c`) instead of calling `qsort`?
+**Answer:** First, it demonstrates divide-and-conquer sorting explicitly in C17 for DSA evaluation. Second, unlike `qsort` (which is neither guaranteed stable nor immune to $O(n^2)$ worst cases across C standard libraries), `st_merge_sort` guarantees $O(n \log n)$ worst-case time and strict stability (`<=` comparison on left half) for deterministic `doc_id` tie-breaking.
 
----
+### Q20. How does the C backend parse PDF and DOCX files without Python?
+**Answer:** For PDFs, `doc_parser.c` invokes Poppler `pdftotext` securely via POSIX `fork()` + `execvp()` (no shell) and splits stdout on form-feed `\f` page breaks to preserve exact 1-based page numbers. For DOCX files, `doc_parser.c` uses bundled `miniz` to extract `word/document.xml` purely in memory and parses `<w:t>`, `<w:p>`, and page breaks directly in C.
 
-### Q13. How does `remove_document(doc_id)` avoid scanning the entire inverted index?
-**Answer:** `FingerprintInvertedIndex` maintains a secondary reverse map `_doc_fingerprints: dict[str, set[int]]`. Deleting `doc_id` iterates only over the fingerprints belonging to `doc_id` rather than every key in the corpus index, taking $O(F_{\text{doc}} \cdot \bar{p})$ time instead of $O(|\text{Index}|)$.
+### Q21. How does the single C binary serve both the frontend UI and REST API on port 8080?
+**Answer:** `src/http_server.c` embeds CivetWeb 1.16 with `document_root` pointed at the pre-compiled static bundle in `web/` and registers C handlers for `/api/health`, `/api/stats`, `/api/references`, `/api/analyze`, `/api/reports`, and `/api/algorithms/trace` protected by a `pthread_mutex_t` on the repository.
 
----
-
-### Q14. What happens if a document repeats the same 5-word phrase 500 times?
-**Answer:** Without protection, $500 \times 500 = 250{,}000$ candidate anchor pairs would be created from one repetitive phrase. ScholarTrace caps postings per `(doc_id, fingerprint)` at `25` and caps total postings per fingerprint at `1000` (plus DF filtering above 85% when corpus size $\ge 10$). The trade-off is bounded latency at the cost of skipping universal boilerplate phrases.
-
----
-
-### Q15. Why group verified anchors by the diagonal $d = \text{query\_pos} - \text{source\_pos}$?
-**Answer:** If a contiguous exact passage of 30 words starts at query index 10 and source index 50, every anchor inside that passage satisfies $q - s = 10 - 50 = -40$. Sorting verified anchors by `(q - s, q)` and tracking `diagonal_last_end[d]` lets us extend the first anchor once across all 30 words and skip all subsequent redundant anchors on that same diagonal in $O(1)$ time.
-
----
-
-### Q16. Why is token-level LCS bounded to windows of $\le 120$ tokens instead of running on whole papers?
-**Answer:** Full-paper LCS has $O(N \cdot M)$ time and space complexity. Two 8,000-word academic papers would need $6.4 \times 10^7$ DP table cells per pair. By clustering verified fingerprint anchors and bounding each window to $W \le 120$ tokens ($\le 14{,}400$ cells), LCS runs in under 1 millisecond while still aligning small insertions, deletions, and substitutions around matched anchors.
-
----
-
-### Q17. How do you ensure LCS does not inflate similarity by counting unaligned words inside a modified passage?
-**Answer:** LCS traceback returns the exact list of aligned token pairs `[(q_idx, s_idx), ...]`. Only the aligned query token indices (`aligned_query_positions`) are passed into similarity calculation, and only those NOT already covered by exact matches (`additional_approx = approx_set - exact_covered_set`) contribute to `additional_approx_similarity_percent`.
-
----
-
-### Q18. What are the honest limitations of token-level LCS for detecting paraphrasing?
-**Answer:** LCS operates on exact normalized word tokens. It reliably detects light edits (insertions, deletions, minor substitutions) when enough shared words remain around verified anchors, with alignment ratio $\ge 55\%$. It does **not** detect deep semantic paraphrasing where a passage is completely rewritten with different synonyms and sentence structure.
-
----
-
-### Q19. Why is interval merging mandatory when calculating overall similarity?
-**Answer:** A 20-word paragraph in a submission might appear in 3 different reference papers (or overlap partially across 2 sources). Summing per-source matched tokens would count those 20 words 3 times and could even exceed 100%. Sorting all query intervals `[start, end)` with Merge Sort and merging overlapping intervals computes the exact set union of matched query tokens, guaranteeing $0\% \le \text{score} \le 100\%$.
-
----
-
-### Q20. Why implement Merge Sort explicitly instead of calling Quicksort or relying solely on Python's `sort()`?
-**Answer:** First, for DSA demonstration, `merge_sort.py` explicitly implements divide-and-conquer splitting and stable merging from scratch. Second, unlike naive Quicksort ($O(n^2)$ worst case), Merge Sort guarantees $O(n \log n)$ worst-case time and stability, ensuring deterministic tie-breaking on `doc_id` when two reference papers have equal matched token counts.
-
----
-
-### Q21. How are multi-source overlapping highlights rendered accurately in the UI?
-**Answer:** `report_service.py` runs a sweep-line algorithm over all passage character boundaries (`query_char_start`, `query_char_end`), partitioning `submitted_text` into disjoint character segments where each segment carries the full ordered list `passage_ids` of all covering matches. Clicking a segment opens `PassageInspector` with a multi-source switcher showing the actual excerpt and page number from every matching reference paper.
-
----
-
-### Q22. How does ScholarTrace handle optional exclusions (bibliography and quoted text) without breaking the similarity formula?
-**Answer:** Excluded tokens remain in the token array with `eligible = False` (so token indices and character offsets stay exact), are skipped during k-gram construction (preventing false cross-boundary k-grams), and are removed from the denominator `total_eligible_query_tokens`. The report displays an explicit banner stating which exclusions were active and the exact denominator used.
+### Q22. How does ScholarTrace protect against SSRF, SQL injection, and command injection in C?
+**Answer:** (1) All SQLite queries use `sqlite3_prepare_v2` + `sqlite3_bind_*` parameterized bindings. (2) Subprocesses (`pdftotext`, `curl`) use `fork()` + `execvp()` with no shell. (3) External imports validate arXiv IDs and restrict hosts strictly to `arxiv.org` / `export.arxiv.org` over HTTPS (`curl --proto =https --proto-redir =https`). (4) Uploaded filenames are sanitized via `st_sanitize_filename()` to strip directory traversal.

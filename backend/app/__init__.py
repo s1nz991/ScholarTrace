@@ -1,1 +1,0 @@
-"""ScholarTrace backend package."""

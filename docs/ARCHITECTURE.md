@@ -1,70 +1,71 @@
-# ScholarTrace — System Architecture
+# ScholarTrace — ISO C17 System Architecture
 
 ## 1. Architectural Philosophy & Independence
 
-ScholarTrace is an independently engineered academic paper similarity detection system designed for natural-language scientific manuscripts (PDF, DOCX, TXT, and pasted academic prose).
+ScholarTrace is an independently implemented **ISO C17** academic paper similarity detection system designed for natural-language research manuscripts (PDF, DOCX, TXT, and pasted text).
 
-It draws architectural and algorithmic inspiration from **[JPlag](https://github.com/jplag/JPlag)** — specifically token-based normalization, anchor-based match detection, non-overlapping coverage accounting, and side-by-side passage attribution — while being implemented completely from scratch for natural-language academic documents with zero upstream JPlag code, git history, or dependencies.
+It draws high-level conceptual inspiration from **[JPlag](https://github.com/jplag/JPlag)** (token-based matching, anchor verification, non-overlapping coverage, and side-by-side match reporting), while being written completely from scratch in C17 with zero JPlag code, zero JPlag Git history, and zero Python or Node.js runtime dependencies.
 
-## 2. High-Level System Architecture
+## 2. Single-Binary Runtime Architecture
 
 ```mermaid
 flowchart TB
-    UI["React + Vite Frontend (Dashboard, Repository, Similarity Report, DSA Visualizer)"]
-    API["FastAPI REST Layer (/api/*)"]
-    PARSER["Document Parser (PyMuPDF PDF, python-docx DOCX, TXT)"]
-    IMPORTER["Open-Access Importer (arXiv Atom API + Full-Text PDF, SSRF Allowlist)"]
-    REPO["Paper Repository Service (Thread-Safe Memory Cache + SQLite Sync)"]
-    DSA["Core DSA Engine (backend/app/algorithms/)"]
-    DB[("SQLite Database (papers, fingerprints, reports)")]
+    CLI["Standalone Terminal CLI (./scholartrace analyze|add|import|list|trace|stats)"]
+    BROWSER["Browser UI (Bundled static HTML/CSS/JS in web/)"]
+    HTTP["Embedded CivetWeb C HTTP Server (:8080)"]
+    PARSER["C17 Document Parser (fork+execvp pdftotext PDF, miniz DOCX, TXT)"]
+    REPO["Native SQLite C API Repository + SSRF-Protected arXiv Importer"]
+    DSA["Pure ISO C17 DSA Engine (src/*.c)"]
+    DB[("SQLite Database (data/scholartrace.db)")]
 
-    UI -->|HTTP / JSON / Multipart| API
-    API --> PARSER
-    API --> IMPORTER
-    API --> REPO
-    API --> DSA
-    IMPORTER --> PARSER
+    BROWSER -->|HTTP :8080 Static + /api/*| HTTP
+    HTTP --> PARSER
+    HTTP --> REPO
+    HTTP --> DSA
+    CLI --> PARSER
+    CLI --> REPO
+    CLI --> DSA
     REPO --> DSA
     REPO --> DB
 ```
 
-## 3. Core DSA Detection Pipeline
+## 3. Core C17 DSA Detection Pipeline
 
 ```mermaid
 flowchart LR
-    T["1. Tokenizer\n(offsets + pages)"] --> RH["2. Rabin-Karp\nRolling Hash (k=5)"]
-    RH --> W["3. Winnowing\nMonotonic Deque (w=4)"]
-    W --> IDX["4. Inverted Index\nHash Table Lookup"]
-    IDX --> PM["5. Anchor Verification\n& Exact Extension (>=8)"]
-    PM --> LCS["6. Bounded Token LCS\n(Modified Windows <=120)"]
-    PM --> IM["7. Interval Merging\n(No Double Counting)"]
+    T["1. tokenizer.c\n(offsets + pages)"] --> RH["2. rolling_hash.c\n(61-bit Rabin-Karp, k=5)"]
+    RH --> W["3. winnowing.c\n(Circular Monotonic Deque, w=4)"]
+    W --> IDX["4. inverted_index.c\n(Chained Hash Table + Rehash)"]
+    IDX --> PM["5. passage_matcher.c\n(Verify + Diagonal Extend >=8)"]
+    PM --> LCS["6. lcs.c\n(Bounded 2D DP <=120 tok)"]
+    PM --> IM["7. intervals.c\n(Merge Sort + Union Mask)"]
     LCS --> IM
-    IM --> MS["8. Merge Sort Ranking\n(Deterministic Tie-Break)"]
-    MS --> REP["9. Report & Multi-Source\nHighlight Segmentation"]
+    IM --> MS["8. merge_sort.c\n(Stable Ranking + Tie-Break)"]
+    MS --> REP["9. report.c\n(Sweep-Line Segments + CLI/JSON)"]
 ```
 
-## 4. Layer Separation
+## 4. Module Breakdown
 
-- **`backend/app/algorithms/`**: Pure Python DSA implementations decoupled from FastAPI, SQLite, and file I/O:
-  - `tokenizer.py`, `rolling_hash.py`, `winnowing.py`, `inverted_index.py`, `passage_matcher.py`, `lcs.py`, `intervals.py`, `merge_sort.py`, `similarity.py`.
-- **`backend/app/services/`**: Application infrastructure:
-  - `document_parser.py` (validation, safe filename sanitization, PDF/DOCX/TXT extraction, encrypted/scanned PDF detection).
-  - `paper_importer.py` (SSRF-hardened arXiv open-access metadata + full-text PDF downloader).
-  - `paper_repository.py` (persistent SQLite repository synchronized with in-memory `FingerprintInvertedIndex`, supporting startup recovery).
-  - `report_service.py` (sweep-line multi-source highlight segmentation, report persistence, JSON export).
-- **`backend/app/api/routes.py` & `backend/app/main.py`**: REST API surface and lifecycle initialization.
-- **`frontend/src/`**: Responsive React + Vite client featuring Dashboard, Reference Repository, Side-by-Side Similarity Report, and live DSA Algorithm Visualizer.
+- **Core DSA Layer (`src/` & `include/`)**:
+  - `tokenizer.c` — UTF-8 ligature expansion, line-break hyphen repair, page-span binary search, bibliography & quote exclusion.
+  - `rolling_hash.c` — Pure ISO C17 61-bit Mersenne modular multiplication (`st_mulmod61`), deterministic word hash, $O(1)$ rolling k-gram hash, collision verification.
+  - `winnowing.c` — Custom circular-buffer monotonic deque (`StIndexDeque`) achieving strict $O(N)$ sliding-window minimum with rightmost-minimum tie-breaking.
+  - `inverted_index.c` — Custom separate-chaining hash table (`StInvertedIndex`) with SplitMix64 bucket hashing, automatic $2\times$ rehashing at 0.75 load factor, reverse document registry for $O(F_{\text{doc}})$ removal, and frequency caps.
+  - `passage_matcher.c` — Collision rejection, diagonal Merge Sort, bidirectional exact extension, per-source deduplication.
+  - `lcs.c` — Anchor clustering + explicit 2D DP table & traceback bounded to $W \le 120$ tokens with max-step-gap filtering.
+  - `intervals.c` — Merge-Sort-backed interval merging and bitmask union coverage.
+  - `merge_sort.c` — Generic stable top-down Merge Sort (`st_merge_sort`).
+  - `similarity.c` — Unified similarity analysis & 7-stage `cJSON` trace serializer.
+- **Infrastructure Layer (`src/`)**:
+  - `doc_parser.c` — Secure `fork()+execvp()` Poppler `pdftotext` PDF parser, pure-C `miniz` DOCX ZIP+XML parser, TXT parser, filename sanitization.
+  - `repository.c` — Native SQLite3 C API persistence (`papers`, `fingerprints`, `reports`), thread-safe `pthread_mutex_t`, startup index recovery, SSRF-hardened `curl` arXiv importer.
+  - `report.c` — Sweep-line multi-source highlight segmentation, report SQLite persistence, terminal report/trace formatter.
+  - `http_server.c` — Embedded CivetWeb 1.16 server on port `8080` serving `web/` static UI and all `/api/*` endpoints including RFC 7578 multipart file uploads.
+  - `main.c` — Unified CLI + server entry point.
 
-## 5. Persistence & Restart Recovery
+## 5. Security & Integrity Safeguards
 
-SQLite stores three normalized tables (`papers`, `fingerprints`, `reports`) with `PRAGMA foreign_keys = ON` and `WAL` journaling:
-- On document upload/import, fingerprints are inserted atomically into both SQLite (`fingerprints` table indexed by `fingerprint_hash` and `doc_id`) and the in-memory `FingerprintInvertedIndex`.
-- On application startup, `PaperRepository.initialize()` reloads all indexed papers and reconstructs the in-memory inverted index directly from SQLite (`index.load_from_sqlite()`).
-- Deleting a paper cascades deletion of all SQLite fingerprint postings and immediately purges the corresponding hash-table entries in memory.
-
-## 6. Security & Integrity Safeguards
-
-- **Upload Validation**: Strict `.pdf`, `.docx`, `.txt` allowlist; 25 MB size limit; sanitized UUID-prefixed filenames preventing path traversal.
-- **SSRF Protection**: External paper imports validate arXiv identifier syntax via regex, restrict hosts strictly to `arxiv.org` and `export.arxiv.org`, require HTTPS, follow redirects only within the allowlist, and verify resolved IP addresses are public (rejecting loopback, private, and link-local ranges).
-- **Graceful Document Errors**: Encrypted PDFs, scanned image-only PDFs without embedded text, empty documents, and corrupted files return clear HTTP 400/422 errors rather than fabricated results.
-- **Academic Integrity Framing**: Every similarity report states explicitly that similarity measures lexical overlap against indexed local papers and is not definitive evidence of plagiarism.
+- **Zero Shell Injection**: Both `pdftotext` and `curl` are invoked exclusively via POSIX `fork()` + `execvp()` with fixed argument vectors (never `system()` or `popen()`).
+- **SSRF Protection**: `st_validate_arxiv_input()` enforces strict arXiv identifier grammar and restricts hosts strictly to `arxiv.org` / `export.arxiv.org` over HTTPS (`curl --proto =https --proto-redir =https`).
+- **Safe File Handling**: Extension allowlist (`.pdf`, `.docx`, `.txt`), 25 MB upload cap, filename path-traversal stripping (`st_sanitize_filename`), binary NUL rejection, encrypted/scanned PDF detection.
+- **Parameterized SQL**: All SQLite statements use `sqlite3_prepare_v2()` and `sqlite3_bind_*()` placeholders.

@@ -1,0 +1,836 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "st_http_server.h"
+#include "st_doc_parser.h"
+#include "st_report.h"
+#include "st_similarity.h"
+#include "civetweb.h"
+#include "cJSON.h"
+
+#include <ctype.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_stop_server = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_stop_server = 1;
+}
+
+typedef struct {
+    StRepository *repo;
+    char web_dir[512];
+} ServerCtx;
+
+static void send_json_response(struct mg_connection *conn, int status_code, const char *status_text, const char *json_str) {
+    size_t len = json_str ? strlen(json_str) : 2;
+    const char *body = json_str ? json_str : "{}";
+    mg_printf(
+        conn,
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: application/json; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
+        status_code, status_text, len
+    );
+    mg_write(conn, body, len);
+}
+
+static void send_error_json(struct mg_connection *conn, int status_code, const char *status_text, const char *detail) {
+    cJSON *err = cJSON_CreateObject();
+    cJSON_AddStringToObject(err, "detail", detail ? detail : "Request error");
+    char *s = cJSON_PrintUnformatted(err);
+    cJSON_Delete(err);
+    send_json_response(conn, status_code, status_text, s);
+    free(s);
+}
+
+static unsigned char *read_request_body(struct mg_connection *conn, size_t max_bytes, size_t *out_len) {
+    *out_len = 0;
+    size_t cap = 16384;
+    size_t len = 0;
+    unsigned char *buf = (unsigned char *)malloc(cap);
+    if (!buf) return NULL;
+
+    for (;;) {
+        if (len + 8192 >= cap) {
+            size_t next = cap * 2;
+            if (next > max_bytes + 65536) next = max_bytes + 65536;
+            if (len >= max_bytes + 65536) {
+                free(buf);
+                return NULL;
+            }
+            unsigned char *grown = (unsigned char *)realloc(buf, next);
+            if (!grown) {
+                free(buf);
+                return NULL;
+            }
+            buf = grown;
+            cap = next;
+        }
+        int r = mg_read(conn, buf + len, cap - len - 1);
+        if (r <= 0) break;
+        len += (size_t)r;
+    }
+    buf[len] = '\0';
+    *out_len = len;
+    return buf;
+}
+
+/* --- Minimal RFC 7578 multipart/form-data parser --- */
+
+typedef struct {
+    char name[128];
+    char filename[256];
+    const unsigned char *data;
+    size_t data_len;
+} MultipartPart;
+
+typedef struct {
+    MultipartPart *parts;
+    size_t count;
+    size_t cap;
+} MultipartForm;
+
+static void mp_free(MultipartForm *f) {
+    free(f->parts);
+    memset(f, 0, sizeof(*f));
+}
+
+static const unsigned char *mem_find(const unsigned char *hay, size_t hlen, const char *needle, size_t nlen) {
+    if (nlen == 0 || nlen > hlen) return NULL;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (hay[i] == (unsigned char)needle[0] && memcmp(hay + i, needle, nlen) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+static void extract_quoted_param(const char *hdr, const char *key, char *out, size_t out_sz) {
+    out[0] = '\0';
+    const char *p = strstr(hdr, key);
+    if (!p) return;
+    p += strlen(key);
+    if (*p == '"') {
+        p++;
+        size_t i = 0;
+        while (*p && *p != '"' && i + 1 < out_sz) out[i++] = *p++;
+        out[i] = '\0';
+    } else {
+        size_t i = 0;
+        while (*p && *p != ';' && *p != '\r' && *p != '\n' && i + 1 < out_sz) out[i++] = *p++;
+        out[i] = '\0';
+    }
+}
+
+static int parse_multipart(const char *content_type, const unsigned char *body, size_t body_len, MultipartForm *out) {
+    memset(out, 0, sizeof(*out));
+    if (!content_type || !body || body_len == 0) return -1;
+
+    const char *bptr = strstr(content_type, "boundary=");
+    if (!bptr) return -1;
+    bptr += 9;
+    char boundary[200];
+    size_t bi = 0;
+    if (*bptr == '"') {
+        bptr++;
+        while (*bptr && *bptr != '"' && bi + 4 < sizeof(boundary)) boundary[bi++] = *bptr++;
+    } else {
+        while (*bptr && *bptr != ';' && !isspace((unsigned char)*bptr) && bi + 4 < sizeof(boundary)) boundary[bi++] = *bptr++;
+    }
+    boundary[bi] = '\0';
+    if (bi == 0) return -1;
+
+    char delim[210];
+    snprintf(delim, sizeof(delim), "--%s", boundary);
+    size_t dlen = strlen(delim);
+
+    const unsigned char *pos = mem_find(body, body_len, delim, dlen);
+    while (pos) {
+        pos += dlen;
+        size_t rem = (size_t)((body + body_len) - pos);
+        if (rem >= 2 && pos[0] == '-' && pos[1] == '-') break; /* closing --boundary-- */
+        if (rem >= 2 && pos[0] == '\r' && pos[1] == '\n') { pos += 2; rem -= 2; }
+        else if (rem >= 1 && pos[0] == '\n') { pos += 1; rem -= 1; }
+
+        const unsigned char *hdr_end = mem_find(pos, rem, "\r\n\r\n", 4);
+        size_t sep_len = 4;
+        if (!hdr_end) {
+            hdr_end = mem_find(pos, rem, "\n\n", 2);
+            sep_len = 2;
+        }
+        if (!hdr_end) break;
+
+        size_t hdr_len = (size_t)(hdr_end - pos);
+        char *hdr_str = st_strndup((const char *)pos, hdr_len);
+        const unsigned char *data_start = hdr_end + sep_len;
+        size_t data_rem = (size_t)((body + body_len) - data_start);
+        const unsigned char *next_delim = mem_find(data_start, data_rem, delim, dlen);
+        if (!next_delim) {
+            free(hdr_str);
+            break;
+        }
+
+        size_t data_len = (size_t)(next_delim - data_start);
+        if (data_len >= 2 && data_start[data_len - 2] == '\r' && data_start[data_len - 1] == '\n') {
+            data_len -= 2;
+        } else if (data_len >= 1 && data_start[data_len - 1] == '\n') {
+            data_len -= 1;
+        }
+
+        if (out->count == out->cap) {
+            size_t ncap = out->cap == 0 ? 16 : out->cap * 2;
+            MultipartPart *grown = (MultipartPart *)realloc(out->parts, ncap * sizeof(MultipartPart));
+            if (!grown) {
+                free(hdr_str);
+                mp_free(out);
+                return -1;
+            }
+            out->parts = grown;
+            out->cap = ncap;
+        }
+
+        MultipartPart *pt = &out->parts[out->count++];
+        memset(pt, 0, sizeof(*pt));
+        extract_quoted_param(hdr_str, "name=", pt->name, sizeof(pt->name));
+        extract_quoted_param(hdr_str, "filename=", pt->filename, sizeof(pt->filename));
+        pt->data = data_start;
+        pt->data_len = data_len;
+        free(hdr_str);
+
+        pos = next_delim;
+    }
+    return 0;
+}
+
+static const MultipartPart *mp_find(const MultipartForm *f, const char *name) {
+    for (size_t i = 0; i < f->count; i++) {
+        if (strcmp(f->parts[i].name, name) == 0) return &f->parts[i];
+    }
+    return NULL;
+}
+
+static char *mp_field_strdup(const MultipartForm *f, const char *name) {
+    const MultipartPart *p = mp_find(f, name);
+    if (!p || p->data_len == 0) return NULL;
+    return st_strndup((const char *)p->data, p->data_len);
+}
+
+static bool mp_field_bool(const MultipartForm *f, const char *name, bool def_val) {
+    const MultipartPart *p = mp_find(f, name);
+    if (!p || p->data_len == 0) return def_val;
+    if (p->data_len == 4 && (strncasecmp((const char *)p->data, "true", 4) == 0)) return true;
+    if (p->data_len == 1 && p->data[0] == '1') return true;
+    if (p->data_len == 5 && (strncasecmp((const char *)p->data, "false", 5) == 0)) return false;
+    if (p->data_len == 1 && p->data[0] == '0') return false;
+    return def_val;
+}
+
+static int mp_field_int(const MultipartForm *f, const char *name, int def_val) {
+    char *s = mp_field_strdup(f, name);
+    if (!s) return def_val;
+    int v = atoi(s);
+    free(s);
+    return v;
+}
+
+/* --- API Route Handlers --- */
+
+static int handle_health(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    st_repo_lock(ctx->repo);
+    cJSON *o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "status", "ok");
+    cJSON_AddStringToObject(o, "service", "ScholarTrace");
+    cJSON_AddStringToObject(o, "engine", "ISO C17");
+    cJSON_AddStringToObject(o, "version", "2.0.0-c17");
+    cJSON_AddNumberToObject(o, "indexed_papers", (double)st_index_document_count(st_repo_get_index(ctx->repo)));
+    cJSON_AddNumberToObject(o, "unique_fingerprints", (double)st_index_unique_fingerprint_count(st_repo_get_index(ctx->repo)));
+    st_repo_unlock(ctx->repo);
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    send_json_response(conn, 200, "OK", s);
+    free(s);
+    return 200;
+}
+
+static int handle_stats(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    StRepoStats stats;
+    st_repo_get_stats(ctx->repo, &stats);
+    cJSON *o = st_repo_stats_to_json(&stats);
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    send_json_response(conn, 200, "OK", s);
+    free(s);
+    return 200;
+}
+
+static int handle_references_list(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    char search[256] = {0};
+    if (ri->query_string) {
+        mg_get_var(ri->query_string, strlen(ri->query_string), "search", search, sizeof(search));
+    }
+    cJSON *o = st_repo_list_papers_json(ctx->repo, search[0] ? search : NULL);
+    char *s = cJSON_PrintUnformatted(o);
+    cJSON_Delete(o);
+    send_json_response(conn, 200, "OK", s);
+    free(s);
+    return 200;
+}
+
+static int handle_references_upload(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/references/upload");
+        return 405;
+    }
+
+    const char *ct = mg_get_header(conn, "Content-Type");
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, ST_MAX_FILE_SIZE_BYTES + 262144, &body_len);
+    if (!body) {
+        send_error_json(conn, 413, "Payload Too Large", "Upload exceeded maximum size limit (25 MB).");
+        return 413;
+    }
+
+    MultipartForm form;
+    if (parse_multipart(ct, body, body_len, &form) != 0) {
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Expected multipart/form-data payload.");
+        return 400;
+    }
+
+    const MultipartPart *file_part = mp_find(&form, "file");
+    if (!file_part || !file_part->filename[0]) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Missing 'file' field in upload.");
+        return 400;
+    }
+
+    char err[512] = {0};
+    StParsedDoc parsed;
+    if (st_parse_uploaded_bytes(file_part->filename, file_part->data, file_part->data_len, &parsed, err, sizeof(err)) != 0) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    char safe_name[200];
+    st_sanitize_filename(file_part->filename, safe_name, sizeof(safe_name));
+    char *title = mp_field_strdup(&form, "title");
+    char *authors = mp_field_strdup(&form, "authors");
+    char *year_s = mp_field_strdup(&form, "year");
+    char *doi = mp_field_strdup(&form, "doi");
+    char *source_url = mp_field_strdup(&form, "source_url");
+    char *license_info = mp_field_strdup(&form, "license_info");
+    char *source_type = mp_field_strdup(&form, "source_type");
+
+    /* Default title from sanitized filename stem if omitted */
+    char fallback_title[200];
+    snprintf(fallback_title, sizeof(fallback_title), "%s", safe_name);
+    char *dot = strrchr(fallback_title, '.');
+    if (dot) *dot = '\0';
+    for (char *p = fallback_title; *p; p++) {
+        if (*p == '_') *p = ' ';
+    }
+
+    char paper_id[64] = {0};
+    int has_year = (year_s && *year_s) ? 1 : 0;
+    int year = has_year ? atoi(year_s) : 0;
+
+    int rc = st_repo_add_paper(
+        ctx->repo,
+        &parsed,
+        (title && *title) ? title : fallback_title,
+        authors,
+        has_year,
+        year,
+        doi,
+        source_url,
+        license_info,
+        source_type,
+        safe_name,
+        NULL,
+        NULL,
+        paper_id,
+        sizeof(paper_id),
+        err,
+        sizeof(err)
+    );
+
+    st_parsed_doc_free(&parsed);
+    free(title);
+    free(authors);
+    free(year_s);
+    free(doi);
+    free(source_url);
+    free(license_info);
+    free(source_type);
+    mp_free(&form);
+    free(body);
+
+    if (rc != 0) {
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    st_repo_lock(ctx->repo);
+    cJSON *resp = st_repo_paper_to_json(st_repo_find_paper(ctx->repo, paper_id));
+    st_repo_unlock(ctx->repo);
+    char *s = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    send_json_response(conn, 201, "Created", s);
+    free(s);
+    return 201;
+}
+
+static int handle_references_import(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/references/import");
+        return 405;
+    }
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, 65536, &body_len);
+    if (!body) {
+        send_error_json(conn, 400, "Bad Request", "Empty or invalid request body.");
+        return 400;
+    }
+    cJSON *req = cJSON_Parse((const char *)body);
+    free(body);
+    if (!req) {
+        send_error_json(conn, 400, "Bad Request", "Malformed JSON body.");
+        return 400;
+    }
+    cJSON *id_item = cJSON_GetObjectItemCaseSensitive(req, "identifier_or_url");
+    if (!cJSON_IsString(id_item) || !id_item->valuestring) {
+        cJSON_Delete(req);
+        send_error_json(conn, 400, "Bad Request", "Missing 'identifier_or_url' string field.");
+        return 400;
+    }
+
+    char paper_id[64] = {0};
+    char err[512] = {0};
+    int rc = st_repo_import_arxiv(ctx->repo, id_item->valuestring, paper_id, sizeof(paper_id), err, sizeof(err));
+    cJSON_Delete(req);
+    if (rc != 0) {
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    st_repo_lock(ctx->repo);
+    cJSON *resp = st_repo_paper_to_json(st_repo_find_paper(ctx->repo, paper_id));
+    st_repo_unlock(ctx->repo);
+    char *s = cJSON_PrintUnformatted(resp);
+    cJSON_Delete(resp);
+    send_json_response(conn, 201, "Created", s);
+    free(s);
+    return 201;
+}
+
+static int handle_references_dispatch(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *uri = ri->local_uri;
+
+    if (strcmp(uri, "/api/references") == 0 || strcmp(uri, "/api/references/") == 0) {
+        return handle_references_list(conn, cbdata);
+    }
+    if (strcmp(uri, "/api/references/upload") == 0) {
+        return handle_references_upload(conn, cbdata);
+    }
+    if (strcmp(uri, "/api/references/import") == 0) {
+        return handle_references_import(conn, cbdata);
+    }
+
+    /* DELETE /api/references/{id} */
+    if (strncmp(uri, "/api/references/", 16) == 0 && strcmp(ri->request_method, "DELETE") == 0) {
+        const char *paper_id = uri + 16;
+        if (!*paper_id || strchr(paper_id, '/')) {
+            send_error_json(conn, 400, "Bad Request", "Invalid paper ID.");
+            return 400;
+        }
+        if (!st_repo_remove_paper(ctx->repo, paper_id)) {
+            send_error_json(conn, 404, "Not Found", "Reference paper not found.");
+            return 404;
+        }
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddBoolToObject(o, "deleted", true);
+        cJSON_AddStringToObject(o, "id", paper_id);
+        cJSON_AddStringToObject(o, "message", "Reference paper and its inverted index entries were removed.");
+        char *s = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    send_error_json(conn, 404, "Not Found", "Endpoint not found.");
+    return 404;
+}
+
+static int handle_analyze(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/analyze");
+        return 405;
+    }
+
+    const char *ct = mg_get_header(conn, "Content-Type");
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, ST_MAX_FILE_SIZE_BYTES + 262144, &body_len);
+    if (!body) {
+        send_error_json(conn, 413, "Payload Too Large", "Submission exceeded maximum size limit (25 MB).");
+        return 413;
+    }
+
+    MultipartForm form;
+    if (parse_multipart(ct, body, body_len, &form) != 0) {
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Expected multipart/form-data submission.");
+        return 400;
+    }
+
+    StAnalysisConfig cfg = st_default_config();
+    cfg.k = mp_field_int(&form, "k", ST_DEFAULT_K);
+    cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
+    cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
+    cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
+    cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
+
+    if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
+        cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Invalid DSA parameters (k: 2..12, w: 1..12, min_passage_length: 3..100).");
+        return 400;
+    }
+
+    const MultipartPart *file_part = mp_find(&form, "file");
+    const MultipartPart *text_part = mp_find(&form, "text");
+    char *title = mp_field_strdup(&form, "title");
+
+    char err[512] = {0};
+    StParsedDoc parsed;
+    char resolved_title[256];
+    int prc = -1;
+
+    if (file_part && file_part->filename[0]) {
+        prc = st_parse_uploaded_bytes(file_part->filename, file_part->data, file_part->data_len, &parsed, err, sizeof(err));
+        if (title && *title) {
+            snprintf(resolved_title, sizeof(resolved_title), "%s", title);
+        } else {
+            st_sanitize_filename(file_part->filename, resolved_title, sizeof(resolved_title));
+            char *dot = strrchr(resolved_title, '.');
+            if (dot) *dot = '\0';
+        }
+    } else if (text_part && text_part->data_len > 0) {
+        prc = st_parse_plain_text((const char *)text_part->data, text_part->data_len, &parsed, err, sizeof(err));
+        snprintf(resolved_title, sizeof(resolved_title), "%s", (title && *title) ? title : "Pasted Academic Submission");
+    } else {
+        snprintf(err, sizeof(err), "Provide either an uploaded file (PDF, DOCX, TXT) or pasted academic text.");
+    }
+
+    free(title);
+    mp_free(&form);
+    free(body);
+
+    if (prc != 0) {
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    StTokenizedDoc qdoc;
+    if (st_tokenize_parsed_doc(&parsed, "submission", cfg.exclude_bibliography, cfg.exclude_quotes, &qdoc) != 0 ||
+        qdoc.eligible_token_count == 0) {
+        st_tokenized_doc_free(&qdoc);
+        st_parsed_doc_free(&parsed);
+        send_error_json(conn, 400, "Bad Request", "No eligible words remain after normalization and active exclusions.");
+        return 400;
+    }
+
+    st_repo_lock(ctx->repo);
+    StInvertedIndex *transient = NULL;
+    const StInvertedIndex *active_idx = st_repo_get_index(ctx->repo);
+    if (cfg.k != st_repo_get_k(ctx->repo) || cfg.w != st_repo_get_w(ctx->repo)) {
+        transient = st_repo_build_transient_index(ctx->repo, cfg.k, cfg.w);
+        active_idx = transient;
+    }
+
+    StSimilarityResult analysis;
+    int arc = st_analyze_document(&qdoc, active_idx, st_repo_doc_lookup_cb, ctx->repo, &cfg, &analysis);
+    if (transient) st_index_destroy(transient);
+
+    if (arc != 0) {
+        st_repo_unlock(ctx->repo);
+        st_tokenized_doc_free(&qdoc);
+        st_parsed_doc_free(&parsed);
+        send_error_json(conn, 500, "Internal Server Error", "Similarity analysis failed.");
+        return 500;
+    }
+
+    /* Unlock before st_create_and_save_report? Build report while holding lock, save uses lock so unlock right before save. */
+    /* Wait: st_create_and_save_report calls st_repo_save_report which acquires repo->lock!
+       So we must NOT hold repo->lock across st_create_and_save_report. */
+    st_repo_unlock(ctx->repo);
+
+    cJSON *report = st_create_and_save_report(ctx->repo, resolved_title, parsed.file_format, &qdoc, &analysis);
+    st_similarity_result_free(&analysis);
+    st_tokenized_doc_free(&qdoc);
+    st_parsed_doc_free(&parsed);
+
+    if (!report) {
+        send_error_json(conn, 500, "Internal Server Error", "Failed generating similarity report.");
+        return 500;
+    }
+
+    char *s = cJSON_PrintUnformatted(report);
+    cJSON_Delete(report);
+    send_json_response(conn, 200, "OK", s);
+    free(s);
+    return 200;
+}
+
+static int handle_reports_dispatch(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *uri = ri->local_uri;
+
+    if (strcmp(uri, "/api/reports") == 0 || strcmp(uri, "/api/reports/") == 0) {
+        int limit = 15;
+        if (ri->query_string) {
+            char lbuf[16] = {0};
+            if (mg_get_var(ri->query_string, strlen(ri->query_string), "limit", lbuf, sizeof(lbuf)) > 0) {
+                limit = atoi(lbuf);
+                if (limit < 1) limit = 1;
+                if (limit > 50) limit = 50;
+            }
+        }
+        cJSON *arr = st_repo_list_recent_reports_json(ctx->repo, limit);
+        char *s = cJSON_PrintUnformatted(arr);
+        cJSON_Delete(arr);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strncmp(uri, "/api/reports/", 13) == 0) {
+        const char *rest = uri + 13;
+        char rep_id[96];
+        bool is_export = false;
+        const char *slash = strchr(rest, '/');
+        if (slash) {
+            if (strcmp(slash, "/export") != 0) {
+                send_error_json(conn, 404, "Not Found", "Unknown report sub-route.");
+                return 404;
+            }
+            size_t ilen = (size_t)(slash - rest);
+            if (ilen == 0 || ilen >= sizeof(rep_id)) {
+                send_error_json(conn, 400, "Bad Request", "Invalid report ID.");
+                return 400;
+            }
+            memcpy(rep_id, rest, ilen);
+            rep_id[ilen] = '\0';
+            is_export = true;
+        } else {
+            snprintf(rep_id, sizeof(rep_id), "%s", rest);
+        }
+
+        char *json = st_repo_get_report_json(ctx->repo, rep_id);
+        if (!json) {
+            send_error_json(conn, 404, "Not Found", "Report not found.");
+            return 404;
+        }
+
+        if (is_export) {
+            cJSON *parsed = cJSON_Parse(json);
+            free(json);
+            char *pretty = parsed ? cJSON_Print(parsed) : NULL;
+            cJSON_Delete(parsed);
+            size_t plen = pretty ? strlen(pretty) : 2;
+            mg_printf(
+                conn,
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/json; charset=utf-8\r\n"
+                "Content-Disposition: attachment; filename=\"scholartrace_report_%s.json\"\r\n"
+                "Content-Length: %zu\r\n"
+                "Connection: close\r\n\r\n",
+                rep_id, plen
+            );
+            mg_write(conn, pretty ? pretty : "{}", plen);
+            free(pretty);
+            return 200;
+        } else {
+            send_json_response(conn, 200, "OK", json);
+            free(json);
+            return 200;
+        }
+    }
+
+    send_error_json(conn, 404, "Not Found", "Report endpoint not found.");
+    return 404;
+}
+
+static int handle_trace(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/algorithms/trace");
+        return 405;
+    }
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, 65536, &body_len);
+    if (!body) {
+        send_error_json(conn, 400, "Bad Request", "Empty trace request.");
+        return 400;
+    }
+    cJSON *req = cJSON_Parse((const char *)body);
+    free(body);
+    if (!req) {
+        send_error_json(conn, 400, "Bad Request", "Malformed JSON body.");
+        return 400;
+    }
+
+    cJSON *txt = cJSON_GetObjectItemCaseSensitive(req, "text");
+    if (!cJSON_IsString(txt) || !txt->valuestring || !txt->valuestring[0]) {
+        cJSON_Delete(req);
+        send_error_json(conn, 400, "Bad Request", "Missing 'text' field for algorithm trace.");
+        return 400;
+    }
+
+    StAnalysisConfig cfg = st_default_config();
+    cJSON *jk = cJSON_GetObjectItemCaseSensitive(req, "k");
+    cJSON *jw = cJSON_GetObjectItemCaseSensitive(req, "w");
+    cJSON *jm = cJSON_GetObjectItemCaseSensitive(req, "min_passage_length");
+    cJSON *jl = cJSON_GetObjectItemCaseSensitive(req, "enable_lcs");
+    cJSON *jb = cJSON_GetObjectItemCaseSensitive(req, "exclude_bibliography");
+    cJSON *jq = cJSON_GetObjectItemCaseSensitive(req, "exclude_quotes");
+
+    if (cJSON_IsNumber(jk)) cfg.k = jk->valueint;
+    if (cJSON_IsNumber(jw)) cfg.w = jw->valueint;
+    if (cJSON_IsNumber(jm)) cfg.min_passage_length = jm->valueint;
+    if (cJSON_IsBool(jl)) cfg.enable_lcs = cJSON_IsTrue(jl);
+    if (cJSON_IsBool(jb)) cfg.exclude_bibliography = cJSON_IsTrue(jb);
+    if (cJSON_IsBool(jq)) cfg.exclude_quotes = cJSON_IsTrue(jq);
+
+    if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
+        cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
+        cJSON_Delete(req);
+        send_error_json(conn, 400, "Bad Request", "Invalid trace parameters.");
+        return 400;
+    }
+
+    StTokenizedDoc qdoc;
+    if (st_tokenize_text(txt->valuestring, "trace_input", cfg.exclude_bibliography, cfg.exclude_quotes, &qdoc) != 0 ||
+        qdoc.eligible_token_count == 0) {
+        cJSON_Delete(req);
+        st_tokenized_doc_free(&qdoc);
+        send_error_json(conn, 400, "Bad Request", "Input text contains no eligible tokens to trace.");
+        return 400;
+    }
+    cJSON_Delete(req);
+
+    st_repo_lock(ctx->repo);
+    StInvertedIndex *transient = NULL;
+    const StInvertedIndex *active_idx = st_repo_get_index(ctx->repo);
+    if (cfg.k != st_repo_get_k(ctx->repo) || cfg.w != st_repo_get_w(ctx->repo)) {
+        transient = st_repo_build_transient_index(ctx->repo, cfg.k, cfg.w);
+        active_idx = transient;
+    }
+    cJSON *trace = st_trace_algorithm_pipeline(
+        &qdoc, active_idx, st_repo_doc_lookup_cb, st_repo_title_lookup_cb, ctx->repo, &cfg
+    );
+    if (transient) st_index_destroy(transient);
+    st_repo_unlock(ctx->repo);
+    st_tokenized_doc_free(&qdoc);
+
+    if (!trace) {
+        send_error_json(conn, 500, "Internal Server Error", "Algorithm trace failed.");
+        return 500;
+    }
+    char *s = cJSON_PrintUnformatted(trace);
+    cJSON_Delete(trace);
+    send_json_response(conn, 200, "OK", s);
+    free(s);
+    return 200;
+}
+
+int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
+    if (!repo) return 1;
+
+    ServerCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.repo = repo;
+    snprintf(ctx.web_dir, sizeof(ctx.web_dir), "%s", (web_dir && *web_dir) ? web_dir : "web");
+
+    char port_str[32];
+    snprintf(port_str, sizeof(port_str), "127.0.0.1:%d", port);
+
+    const char *options[] = {
+        "document_root", ctx.web_dir,
+        "listening_ports", port_str,
+        "num_threads", "4",
+        "enable_directory_listing", "no",
+        "index_files", "index.html",
+        NULL
+    };
+
+    mg_init_library(0);
+    struct mg_callbacks callbacks;
+    memset(&callbacks, 0, sizeof(callbacks));
+
+    struct mg_context *mg = mg_start(&callbacks, NULL, options);
+    if (!mg) {
+        fprintf(stderr, "Failed to start CivetWeb HTTP server on %s (web_dir=%s)\n", port_str, ctx.web_dir);
+        mg_exit_library();
+        return 1;
+    }
+
+    mg_set_request_handler(mg, "/api/health", handle_health, &ctx);
+    mg_set_request_handler(mg, "/api/stats", handle_stats, &ctx);
+    mg_set_request_handler(mg, "/api/references", handle_references_dispatch, &ctx);
+    mg_set_request_handler(mg, "/api/analyze", handle_analyze, &ctx);
+    mg_set_request_handler(mg, "/api/reports", handle_reports_dispatch, &ctx);
+    mg_set_request_handler(mg, "/api/algorithms/trace", handle_trace, &ctx);
+
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+
+    StRepoStats stats;
+    st_repo_get_stats(repo, &stats);
+    printf("========================================================================\n");
+    printf("  ScholarTrace C17 Server running at http://127.0.0.1:%d\n", port);
+    printf("  Static UI Directory : %s\n", ctx.web_dir);
+    printf("  Indexed Papers      : %zu (%zu unique fingerprints)\n",
+           stats.total_papers, stats.unique_fingerprints);
+    printf("  Press Ctrl+C to stop.\n");
+    printf("========================================================================\n");
+    fflush(stdout);
+
+    struct timespec sleep_ts = { 0, 100000000L }; /* 100 ms */
+    while (!g_stop_server) {
+        nanosleep(&sleep_ts, NULL);
+    }
+
+    printf("\nShutting down ScholarTrace C17 server...\n");
+    mg_stop(mg);
+    mg_exit_library();
+    return 0;
+}
