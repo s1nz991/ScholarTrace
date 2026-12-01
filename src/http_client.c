@@ -154,10 +154,17 @@ void st_load_online_config(StOnlineConfig *cfg) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     copy_env_str("OPENALEX_API_KEY", cfg->openalex_api_key, sizeof(cfg->openalex_api_key));
+    copy_env_str("CORE_API_KEY", cfg->core_api_key, sizeof(cfg->core_api_key));
     copy_env_str("SCHOLARTRACE_CONTACT_EMAIL", cfg->contact_email, sizeof(cfg->contact_email));
     copy_env_str("UNPAYWALL_EMAIL", cfg->unpaywall_email, sizeof(cfg->unpaywall_email));
     copy_env_str("CROSSREF_MAILTO", cfg->crossref_mailto, sizeof(cfg->crossref_mailto));
     copy_env_str("SEMANTIC_SCHOLAR_API_KEY", cfg->semantic_scholar_api_key, sizeof(cfg->semantic_scholar_api_key));
+
+    cfg->europe_pmc_enabled = true;
+    const char *epmc = getenv("EUROPE_PMC_ENABLED");
+    if (epmc && (strcasecmp(epmc, "false") == 0 || strcmp(epmc, "0") == 0)) {
+        cfg->europe_pmc_enabled = false;
+    }
 
     if (!cfg->unpaywall_email[0] && cfg->contact_email[0]) {
         snprintf(cfg->unpaywall_email, sizeof(cfg->unpaywall_email), "%s", cfg->contact_email);
@@ -170,7 +177,9 @@ void st_load_online_config(StOnlineConfig *cfg) {
     cfg->max_queries = read_env_int("SCHOLARTRACE_MAX_QUERIES", 4, 1, 8);
     cfg->max_candidates_per_query = read_env_int("SCHOLARTRACE_MAX_CANDIDATES_PER_QUERY", 6, 1, 15);
     cfg->max_downloads = read_env_int("SCHOLARTRACE_MAX_DOWNLOADS", 5, 1, 12);
-    cfg->max_disk_mb = read_env_int("SCHOLARTRACE_MAX_DISK_MB", 250, 20, 2048);
+    cfg->max_disk_mb = read_env_int("SCHOLARTRACE_MAX_DISK_MB", 250, 20, 20480);
+    cfg->bulk_max_disk_mb = read_env_int("SCHOLARTRACE_BULK_MAX_DISK_MB", 2048, 50, 20480);
+    cfg->bulk_workers = read_env_int("SCHOLARTRACE_BULK_WORKERS", 4, 1, 6);
     cfg->online_timeout_sec = read_env_int("SCHOLARTRACE_ONLINE_TIMEOUT_SEC", 60, 10, 180);
     cfg->per_request_timeout_sec = read_env_int("SCHOLARTRACE_REQUEST_TIMEOUT_SEC", 18, 5, 45);
     int max_pdf_mb = read_env_int("SCHOLARTRACE_MAX_PDF_MB", 15, 2, 25);
@@ -405,9 +414,11 @@ static StRateSlot g_rate_slots[] = {
     { "openalex",         150,  0 },
     { "crossref",         200,  0 },
     { "arxiv",            900,  0 },
+    { "core",             1200, 0 },
+    { "europe_pmc",       200,  0 },
     { "semantic_scholar", 1100, 0 },
     { "unpaywall",        200,  0 },
-    { "download",         250,  0 },
+    { "download",         120,  0 },
 };
 
 static long long mono_ms(void) {

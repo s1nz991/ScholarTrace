@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_academic_search.h"
+#include "st_bulk_importer.h"
 #include "st_doc_parser.h"
 #include "st_http_server.h"
 #include "st_online_analysis.h"
@@ -11,6 +12,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+static double st_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
+static size_t split_csv_opt(const char *csv, char buf[][40], const char **ptrs, size_t max_items) {
+    if (!csv || !*csv) return 0;
+    size_t n = 0;
+    const char *p = csv;
+    while (*p && n < max_items) {
+        while (*p == ',' || *p == ' ') p++;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ',') p++;
+        size_t len = (size_t)(p - start);
+        while (len > 0 && start[len - 1] == ' ') len--;
+        if (len > 0) {
+            if (len >= 40) len = 39;
+            memcpy(buf[n], start, len);
+            buf[n][len] = '\0';
+            ptrs[n] = buf[n];
+            n++;
+        }
+    }
+    return n;
+}
 
 static void print_usage(const char *prog) {
     fprintf(stderr,
@@ -21,8 +51,11 @@ static void print_usage(const char *prog) {
             "                          [--no-lcs] [--exclude-bib] [--exclude-quotes]\n"
             "                          [--online --consent [--max-queries 4] [--max-downloads 5] [--timeout 60]]\n"
             "                          [--json out.json]\n"
-            "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref]\n"
+            "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref|core|europe_pmc]\n"
             "                         [--open-access] [--per-page 10] [--db DB]\n"
+            "  %s bulk-import --target <N> [--subjects s1,s2,...] [--providers p1,p2,...]\n"
+            "                 [--resume <job_id>] [--workers 4] [--max-disk-mb 2048] [--db DB]\n"
+            "  %s benchmark-scale [--db DB]\n"
             "  %s add <file> [--title T] [--authors A] [--year Y] [--doi D] [--url U] [--license L]\n"
             "                 [--source-type uploaded_reference|synthetic_demo] [--db DB]\n"
             "  %s import <arxiv_id_or_url> [--db DB]\n"
@@ -31,7 +64,7 @@ static void print_usage(const char *prog) {
             "  %s rebuild-index [--db DB]\n"
             "  %s trace \"<short academic text>\" [--k 5] [--w 4] [--min-len 8] [--db DB]\n"
             "  %s stats [--db DB]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char *find_opt(int argc, char **argv, const char *flag, const char *def_val) {
@@ -59,7 +92,9 @@ int main(int argc, char **argv) {
     const char *papers_dir = find_opt(argc, argv, "--papers-dir", "data/papers");
 
     char err[512] = {0};
+    double open_t0 = st_now_ms();
     StRepository *repo = st_repo_open(db_path, papers_dir, ST_DEFAULT_K, ST_DEFAULT_W, err, sizeof(err));
+    double open_ms = st_now_ms() - open_t0;
     if (!repo) {
         fprintf(stderr, "Error opening ScholarTrace repository '%s': %s\n", db_path, err);
         return 1;
@@ -172,6 +207,110 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "Failed to rebuild inverted index.\n");
             exit_code = 1;
+        }
+    } else if (strcmp(cmd, "bulk-import") == 0) {
+        StBulkImportOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        opts.target_count = atoi(find_opt(argc, argv, "--target", "100"));
+        opts.max_disk_mb = atoi(find_opt(argc, argv, "--max-disk-mb", "0"));
+        opts.worker_threads = atoi(find_opt(argc, argv, "--workers", "0"));
+        const char *resume_id = find_opt(argc, argv, "--resume", NULL);
+
+        char subj_buf[16][40];
+        const char *subj_ptrs[16];
+        const char *subj_csv = find_opt(argc, argv, "--subjects", NULL);
+        opts.subject_count = split_csv_opt(subj_csv, subj_buf, subj_ptrs, 16);
+        if (opts.subject_count > 0) opts.subjects = subj_ptrs;
+
+        char prov_buf[12][40];
+        const char *prov_ptrs[12];
+        const char *prov_csv = find_opt(argc, argv, "--providers", NULL);
+        opts.provider_count = split_csv_opt(prov_csv, prov_buf, prov_ptrs, 12);
+        if (opts.provider_count > 0) opts.providers = prov_ptrs;
+
+        if (st_bulk_import_run_cli(repo, &opts, resume_id, 1) != 0) {
+            exit_code = 1;
+        }
+    } else if (strcmp(cmd, "benchmark-scale") == 0) {
+        StRepoStats stats;
+        st_repo_get_stats(repo, &stats);
+        StStorageStats st;
+        st_repo_get_storage_stats(repo, &st);
+
+        StAnalysisConfig cfg = st_default_config();
+        const StInvertedIndex *active_idx = st_repo_get_index(repo);
+
+        /* Run 5 realistic queries: synthetic demo submission + 4 varied academic passages */
+        const char *sample_queries[4] = {
+            "Attention mechanisms have become an integral part of compelling sequence modeling and transduction models in various tasks, allowing modeling of dependencies without regard to their distance in the input or output sequences. In this work we propose the Transformer, a model architecture eschewing recurrence and instead relying entirely on self attention to draw global dependencies between input and output representations across multi-head encoder and decoder stacks.",
+            "Quantum entanglement and Bell inequality violations provide foundational tests for quantum information processing, quantum cryptography, and fault-tolerant superconducting qubit architectures. Experimental implementations require low-noise microwave readout resonators, error mitigation protocols, and cryogenic dilution refrigerators operating below twenty millikelvin.",
+            "CRISPR-Cas9 genome editing systems enable targeted double-strand DNA cleavage guided by synthetic single-guide RNA molecules, facilitating homology-directed repair and base editing in mammalian cells. Off-target cleavage profiles are systematically evaluated using high-throughput genome-wide sequencing assays and computational mismatch scoring models.",
+            "Global anthropogenic greenhouse gas emissions drive ocean heat uptake, polar ice sheet mass loss, and regional hydrological extremes across coupled earth system models. Climate mitigation pathways require rapid decarbonization of power generation, grid-scale electrochemical energy storage, and carbon dioxide removal technologies."
+        };
+
+        double query_times_ms[5] = {0};
+        double query_scores[5] = {0};
+        int ran = 0;
+
+        /* Query 0: synthetic demo fixture file if present */
+        StParsedDoc fdoc;
+        if (st_parse_file("data/fixtures/synthetic_demo_submission.txt", &fdoc, err, sizeof(err)) == 0) {
+            StTokenizedDoc qdoc;
+            if (st_tokenize_parsed_doc(&fdoc, "bench_q0", false, false, &qdoc) == 0 && qdoc.eligible_token_count > 0) {
+                StSimilarityResult res;
+                double t0 = st_now_ms();
+                if (st_analyze_document(&qdoc, active_idx, st_repo_doc_lookup_cb, repo, &cfg, &res) == 0) {
+                    query_times_ms[ran] = st_now_ms() - t0;
+                    query_scores[ran] = res.overall_similarity_percent;
+                    ran++;
+                    st_similarity_result_free(&res);
+                }
+                st_tokenized_doc_free(&qdoc);
+            }
+            st_parsed_doc_free(&fdoc);
+        }
+
+        for (int i = 0; i < 4 && ran < 5; i++) {
+            StTokenizedDoc qdoc;
+            if (st_tokenize_text(sample_queries[i], "bench_q", false, false, &qdoc) == 0 && qdoc.eligible_token_count > 0) {
+                StSimilarityResult res;
+                double t0 = st_now_ms();
+                if (st_analyze_document(&qdoc, active_idx, st_repo_doc_lookup_cb, repo, &cfg, &res) == 0) {
+                    query_times_ms[ran] = st_now_ms() - t0;
+                    query_scores[ran] = res.overall_similarity_percent;
+                    ran++;
+                    st_similarity_result_free(&res);
+                }
+                st_tokenized_doc_free(&qdoc);
+            }
+        }
+
+        double sum_ms = 0.0, max_ms = 0.0;
+        for (int i = 0; i < ran; i++) {
+            sum_ms += query_times_ms[i];
+            if (query_times_ms[i] > max_ms) max_ms = query_times_ms[i];
+        }
+        double avg_ms = ran > 0 ? sum_ms / (double)ran : 0.0;
+
+        /* Refresh storage/RSS after running benchmark queries */
+        st_repo_get_storage_stats(repo, &st);
+
+        printf("=== ScholarTrace Scale Benchmark (ISO C17) ===\n");
+        printf("Database                : %s\n", db_path);
+        printf("Indexed Papers          : %zu\n", stats.total_papers);
+        printf("Total Tokens Indexed    : %zu\n", stats.total_tokens_indexed);
+        printf("Unique Fingerprints     : %zu (%zu postings)\n",
+               stats.unique_fingerprints, stats.total_fingerprint_postings);
+        printf("Saved Reports           : %zu\n", stats.saved_reports_count);
+        printf("Repo Startup Load Time  : %.2f ms\n", open_ms);
+        printf("Process Memory (VmRSS)  : %.2f MB\n", (double)st.process_rss_kb / 1024.0);
+        printf("Tokenized LRU Cache     : %zu / %zu docs\n", st.lru_cached_docs, st.lru_cap);
+        printf("SQLite DB Size          : %.2f MB\n", (double)st.db_size_bytes / (1024.0 * 1024.0));
+        printf("Papers Directory Size   : %.2f MB\n", (double)st.papers_dir_bytes / (1024.0 * 1024.0));
+        printf("Total Disk Usage        : %.2f MB\n", (double)st.total_storage_bytes / (1024.0 * 1024.0));
+        printf("Detection Latency (%d q) : avg %.2f ms | max %.2f ms\n", ran, avg_ms, max_ms);
+        if (ran > 0) {
+            printf("  Fixture Submission    : %.2f ms (similarity=%.2f%%)\n", query_times_ms[0], query_scores[0]);
         }
     } else if (strcmp(cmd, "analyze") == 0) {
         if (argc < 3) {

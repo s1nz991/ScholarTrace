@@ -16,6 +16,9 @@ typedef struct {
     char *openalex_id;
     char *arxiv_id;
     char *semantic_scholar_id;
+    char *pmcid;
+    char *core_id;
+    char *subject;
     char *provider;
     char *venue;
     char *abstract_text;
@@ -37,6 +40,8 @@ typedef struct {
     size_t fingerprint_count;
     bool indexed;
     char *created_at;
+    bool tokenized_loaded;
+    uint64_t lru_stamp;
     StTokenizedDoc tokenized;
 } StPaperRecord;
 
@@ -49,6 +54,9 @@ typedef struct {
     const char *openalex_id;
     const char *arxiv_id;
     const char *semantic_scholar_id;
+    const char *pmcid;
+    const char *core_id;
+    const char *subject;
     const char *provider;
     const char *venue;
     const char *abstract_text;
@@ -64,6 +72,15 @@ typedef struct {
     const char *extracted_text_path;
     const char *explicit_id;
 } StPaperAddParams;
+
+typedef struct {
+    size_t db_size_bytes;
+    size_t papers_dir_bytes;
+    size_t total_storage_bytes;
+    size_t lru_cached_docs;
+    size_t lru_cap;
+    size_t process_rss_kb;
+} StStorageStats;
 
 typedef struct {
     size_t total_papers;
@@ -137,16 +154,47 @@ const StPaperRecord *st_repo_find_by_source_url(const StRepository *repo, const 
 const StPaperRecord *st_repo_find_by_doi(const StRepository *repo, const char *doi);
 const StPaperRecord *st_repo_find_by_openalex_id(const StRepository *repo, const char *openalex_id);
 const StPaperRecord *st_repo_find_by_arxiv_id(const StRepository *repo, const char *arxiv_id);
+const StPaperRecord *st_repo_find_by_pmcid(const StRepository *repo, const char *pmcid);
+const StPaperRecord *st_repo_find_by_core_id(const StRepository *repo, const char *core_id);
 const StPaperRecord *st_repo_find_by_checksum(const StRepository *repo, const char *checksum);
 const StPaperRecord *st_repo_find_by_title_year(const StRepository *repo, const char *title, int has_year, int year);
 const StInvertedIndex *st_repo_get_index(const StRepository *repo);
 const char *st_repo_get_papers_dir(const StRepository *repo);
+const char *st_repo_get_db_path(const StRepository *repo);
 int st_repo_get_k(const StRepository *repo);
 int st_repo_get_w(const StRepository *repo);
+
+/* Storage & bounded-memory metrics */
+int st_repo_get_storage_stats(StRepository *repo, StStorageStats *out_stats);
+size_t st_get_process_rss_kb(void);
 
 /* Persistent SQLite response cache for external academic search providers */
 char *st_repo_cache_get(StRepository *repo, const char *cache_key);
 int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *provider, const char *response_json, int ttl_seconds);
+
+/* Bulk import checkpoint & deduplication ledger persistence */
+bool st_repo_bulk_seen_exists(StRepository *repo, const char *key_hash);
+int st_repo_bulk_seen_mark(StRepository *repo, const char *key_hash, const char *provider, const char *outcome);
+int st_repo_bulk_job_save(
+    StRepository *repo,
+    const char *job_id,
+    const char *status,
+    int target_count,
+    const char *subjects_json,
+    const char *providers_json,
+    int discovered_count,
+    int downloaded_count,
+    int indexed_count,
+    int failed_count,
+    int duplicate_count,
+    const char *cursor_json,
+    const char *started_at,
+    const char *updated_at,
+    long long elapsed_ms,
+    const char *last_error
+);
+cJSON *st_repo_bulk_job_load_json(StRepository *repo, const char *job_id);
+cJSON *st_repo_bulk_jobs_list_json(StRepository *repo, int limit);
 
 /* Lookup callbacks compatible with st_analyze_document / st_trace_algorithm_pipeline */
 const StTokenizedDoc *st_repo_doc_lookup_cb(const char *doc_id, void *ctx);
@@ -155,6 +203,7 @@ const char *st_repo_title_lookup_cb(const char *doc_id, void *ctx);
 /* Thread-safe JSON builders for API and CLI */
 cJSON *st_repo_paper_to_json(const StPaperRecord *rec);
 cJSON *st_repo_list_papers_json(StRepository *repo, const char *search);
+cJSON *st_repo_list_papers_paginated_json(StRepository *repo, const char *search, const char *subject, int limit, int offset);
 int st_repo_get_stats(StRepository *repo, StRepoStats *out_stats);
 cJSON *st_repo_stats_to_json(const StRepoStats *stats);
 

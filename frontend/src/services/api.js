@@ -26,9 +26,14 @@ export async function fetchStats() {
   return handleResponse(resp);
 }
 
-export async function fetchReferences(search = '') {
-  const qs = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
-  const resp = await fetch(`${API_BASE}/references${qs}`);
+export async function fetchReferences(search = '', options = {}) {
+  const qs = new URLSearchParams();
+  if (search && search.trim()) qs.set('search', search.trim());
+  if (options.subject) qs.set('subject', options.subject);
+  if (options.limit) qs.set('limit', String(options.limit));
+  if (options.offset) qs.set('offset', String(options.offset));
+  const qstr = qs.toString();
+  const resp = await fetch(`${API_BASE}/references${qstr ? `?${qstr}` : ''}`);
   return handleResponse(resp);
 }
 
@@ -136,4 +141,56 @@ export async function fetchReport(reportId) {
 
 export function getExportReportUrl(reportId) {
   return `${API_BASE}/reports/${encodeURIComponent(reportId)}/export`;
+}
+
+export async function fetchBulkMeta() {
+  const resp = await fetch(`${API_BASE}/bulk-import/meta`);
+  return handleResponse(resp);
+}
+
+export async function fetchBulkStatus(jobId = '') {
+  const qs = jobId ? `?job_id=${encodeURIComponent(jobId)}` : '';
+  const resp = await fetch(`${API_BASE}/bulk-import/status${qs}`);
+  return handleResponse(resp);
+}
+
+export async function fetchBulkJobs() {
+  const resp = await fetch(`${API_BASE}/bulk-import/jobs`);
+  return handleResponse(resp);
+}
+
+export async function startBulkImport(payload) {
+  const resp = await fetch(`${API_BASE}/bulk-import/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleResponse(resp);
+}
+
+export async function pauseBulkImport(jobId = '') {
+  const resp = await fetch(`${API_BASE}/bulk-import/pause`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(jobId ? { job_id: jobId } : {}),
+  });
+  return handleResponse(resp);
+}
+
+export async function resumeBulkImport(jobId = '') {
+  const resp = await fetch(`${API_BASE}/bulk-import/resume`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(jobId ? { job_id: jobId } : {}),
+  });
+  return handleResponse(resp);
+}
+
+export async function cancelBulkImport(jobId = '') {
+  const resp = await fetch(`${API_BASE}/bulk-import/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(jobId ? { job_id: jobId } : {}),
+  });
+  return handleResponse(resp);
 }

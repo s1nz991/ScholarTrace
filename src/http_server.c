@@ -3,6 +3,7 @@
 #include "st_http_server.h"
 #include "st_academic_search.h"
 #include "st_analytics.h"
+#include "st_bulk_importer.h"
 #include "st_doc_parser.h"
 #include "st_fulltext_retriever.h"
 #include "st_online_analysis.h"
@@ -255,7 +256,7 @@ static int handle_health(struct mg_connection *conn, void *cbdata) {
     cJSON_AddStringToObject(o, "status", "ok");
     cJSON_AddStringToObject(o, "service", "ScholarTrace");
     cJSON_AddStringToObject(o, "engine", "ISO C17");
-    cJSON_AddStringToObject(o, "version", "2.0.0-c17");
+    cJSON_AddStringToObject(o, "version", "2.1.0-c17");
     cJSON_AddNumberToObject(o, "indexed_papers", (double)st_index_document_count(st_repo_get_index(ctx->repo)));
     cJSON_AddNumberToObject(o, "unique_fingerprints", (double)st_index_unique_fingerprint_count(st_repo_get_index(ctx->repo)));
     st_repo_unlock(ctx->repo);
@@ -282,10 +283,22 @@ static int handle_references_list(struct mg_connection *conn, void *cbdata) {
     ServerCtx *ctx = (ServerCtx *)cbdata;
     const struct mg_request_info *ri = mg_get_request_info(conn);
     char search[256] = {0};
+    char subject[64] = {0};
+    char limit_s[16] = {0};
+    char offset_s[16] = {0};
     if (ri->query_string) {
-        mg_get_var(ri->query_string, strlen(ri->query_string), "search", search, sizeof(search));
+        size_t qlen = strlen(ri->query_string);
+        mg_get_var(ri->query_string, qlen, "search", search, sizeof(search));
+        mg_get_var(ri->query_string, qlen, "subject", subject, sizeof(subject));
+        mg_get_var(ri->query_string, qlen, "limit", limit_s, sizeof(limit_s));
+        mg_get_var(ri->query_string, qlen, "offset", offset_s, sizeof(offset_s));
     }
-    cJSON *o = st_repo_list_papers_json(ctx->repo, search[0] ? search : NULL);
+    int limit = limit_s[0] ? atoi(limit_s) : 0;
+    int offset = offset_s[0] ? atoi(offset_s) : 0;
+    cJSON *o = (limit > 0 || offset > 0 || subject[0])
+        ? st_repo_list_papers_paginated_json(ctx->repo, search[0] ? search : NULL,
+                                             subject[0] ? subject : NULL, limit, offset)
+        : st_repo_list_papers_json(ctx->repo, search[0] ? search : NULL);
     char *s = cJSON_PrintUnformatted(o);
     cJSON_Delete(o);
     send_json_response(conn, 200, "OK", s);
@@ -1120,6 +1133,163 @@ static int handle_discover_dispatch(struct mg_connection *conn, void *cbdata) {
     return 404;
 }
 
+static int handle_bulk_import_dispatch(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *uri = ri->local_uri;
+
+    if (strcmp(uri, "/api/bulk-import/meta") == 0) {
+        cJSON *o = st_bulk_import_meta_json(ctx->repo);
+        char *s = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strcmp(uri, "/api/bulk-import/jobs") == 0) {
+        cJSON *arr = st_repo_bulk_jobs_list_json(ctx->repo, 15);
+        cJSON *wrap = cJSON_CreateObject();
+        cJSON_AddItemToObject(wrap, "jobs", arr ? arr : cJSON_CreateArray());
+        char *s = cJSON_PrintUnformatted(wrap);
+        cJSON_Delete(wrap);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strcmp(uri, "/api/bulk-import/status") == 0 || strcmp(uri, "/api/bulk-import") == 0 ||
+        strcmp(uri, "/api/bulk-import/") == 0) {
+        char job_id[64] = {0};
+        if (ri->query_string) {
+            mg_get_var(ri->query_string, strlen(ri->query_string), "job_id", job_id, sizeof(job_id));
+        }
+        cJSON *o = st_bulk_import_status_json(ctx->repo, job_id[0] ? job_id : NULL);
+        char *s = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strcmp(uri, "/api/bulk-import/start") == 0) {
+        if (strcmp(ri->request_method, "POST") != 0) {
+            send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/bulk-import/start");
+            return 405;
+        }
+        size_t body_len = 0;
+        unsigned char *body = read_request_body(conn, 65536, &body_len);
+        cJSON *req = (body && body_len > 0) ? cJSON_Parse((const char *)body) : cJSON_CreateObject();
+        free(body);
+        if (!req || !cJSON_IsObject(req)) {
+            cJSON_Delete(req);
+            send_error_json(conn, 400, "Bad Request", "Malformed JSON body.");
+            return 400;
+        }
+
+        StBulkImportOptions opts;
+        memset(&opts, 0, sizeof(opts));
+        cJSON *jt = cJSON_GetObjectItemCaseSensitive(req, "target_count");
+        opts.target_count = cJSON_IsNumber(jt) ? jt->valueint : 100;
+        cJSON *jd = cJSON_GetObjectItemCaseSensitive(req, "max_disk_mb");
+        opts.max_disk_mb = cJSON_IsNumber(jd) ? jd->valueint : 0;
+        cJSON *jw = cJSON_GetObjectItemCaseSensitive(req, "worker_threads");
+        opts.worker_threads = cJSON_IsNumber(jw) ? jw->valueint : 0;
+
+        const char *subj_ptrs[16];
+        size_t subj_n = 0;
+        cJSON *js = cJSON_GetObjectItemCaseSensitive(req, "subjects");
+        if (cJSON_IsArray(js)) {
+            cJSON *it = NULL;
+            cJSON_ArrayForEach(it, js) {
+                if (cJSON_IsString(it) && it->valuestring && it->valuestring[0] && subj_n < 16) {
+                    subj_ptrs[subj_n++] = it->valuestring;
+                }
+            }
+        }
+        if (subj_n > 0) {
+            opts.subjects = subj_ptrs;
+            opts.subject_count = subj_n;
+        }
+
+        const char *prov_ptrs[12];
+        size_t prov_n = 0;
+        cJSON *jp = cJSON_GetObjectItemCaseSensitive(req, "providers");
+        if (cJSON_IsArray(jp)) {
+            cJSON *it = NULL;
+            cJSON_ArrayForEach(it, jp) {
+                if (cJSON_IsString(it) && it->valuestring && it->valuestring[0] && prov_n < 12) {
+                    prov_ptrs[prov_n++] = it->valuestring;
+                }
+            }
+        }
+        if (prov_n > 0) {
+            opts.providers = prov_ptrs;
+            opts.provider_count = prov_n;
+        }
+
+        char job_id[64] = {0};
+        char err[512] = {0};
+        int rc = st_bulk_import_start(ctx->repo, &opts, job_id, sizeof(job_id), err, sizeof(err));
+        cJSON_Delete(req);
+        if (rc != 0) {
+            send_error_json(conn, 409, "Conflict", err);
+            return 409;
+        }
+        cJSON *st = st_bulk_import_status_json(ctx->repo, job_id);
+        char *s = cJSON_PrintUnformatted(st);
+        cJSON_Delete(st);
+        send_json_response(conn, 202, "Accepted", s);
+        free(s);
+        return 202;
+    }
+
+    if (strcmp(uri, "/api/bulk-import/pause") == 0 ||
+        strcmp(uri, "/api/bulk-import/resume") == 0 ||
+        strcmp(uri, "/api/bulk-import/cancel") == 0) {
+        if (strcmp(ri->request_method, "POST") != 0) {
+            send_error_json(conn, 405, "Method Not Allowed", "Use POST for bulk import control actions.");
+            return 405;
+        }
+        size_t body_len = 0;
+        unsigned char *body = read_request_body(conn, 16384, &body_len);
+        cJSON *req = (body && body_len > 0) ? cJSON_Parse((const char *)body) : NULL;
+        free(body);
+        const char *job_id = NULL;
+        if (req && cJSON_IsObject(req)) {
+            cJSON *ji = cJSON_GetObjectItemCaseSensitive(req, "job_id");
+            if (cJSON_IsString(ji) && ji->valuestring && ji->valuestring[0]) job_id = ji->valuestring;
+        }
+
+        char err[512] = {0};
+        int rc = -1;
+        if (strcmp(uri, "/api/bulk-import/pause") == 0) {
+            rc = st_bulk_import_pause(ctx->repo, job_id, err, sizeof(err));
+        } else if (strcmp(uri, "/api/bulk-import/resume") == 0) {
+            rc = st_bulk_import_resume(ctx->repo, job_id, err, sizeof(err));
+        } else {
+            rc = st_bulk_import_cancel(ctx->repo, job_id, err, sizeof(err));
+        }
+        char saved_jid[64] = {0};
+        if (job_id) snprintf(saved_jid, sizeof(saved_jid), "%s", job_id);
+        cJSON_Delete(req);
+
+        if (rc != 0) {
+            send_error_json(conn, 400, "Bad Request", err);
+            return 400;
+        }
+        cJSON *st = st_bulk_import_status_json(ctx->repo, saved_jid[0] ? saved_jid : NULL);
+        char *s = cJSON_PrintUnformatted(st);
+        cJSON_Delete(st);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    send_error_json(conn, 404, "Not Found", "Bulk import endpoint not found.");
+    return 404;
+}
+
 int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     if (!repo) return 1;
 
@@ -1155,6 +1325,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     mg_set_request_handler(mg, "/api/stats", handle_stats, &ctx);
     mg_set_request_handler(mg, "/api/references", handle_references_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/discover", handle_discover_dispatch, &ctx);
+    mg_set_request_handler(mg, "/api/bulk-import", handle_bulk_import_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/analyze", handle_analyze_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/reports", handle_reports_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/algorithms/trace", handle_trace, &ctx);
@@ -1179,6 +1350,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     }
 
     printf("\nShutting down ScholarTrace C17 server...\n");
+    st_bulk_importer_shutdown();
     st_online_jobs_shutdown();
     mg_stop(mg);
     mg_exit_library();

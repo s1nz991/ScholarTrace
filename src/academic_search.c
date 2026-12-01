@@ -26,12 +26,17 @@ void st_discovered_paper_free(StDiscoveredPaper *p) {
     free(p->openalex_id);
     free(p->arxiv_id);
     free(p->semantic_scholar_id);
+    free(p->pmcid);
+    free(p->core_id);
+    free(p->subject);
     free(p->venue);
     free(p->provider);
     free(p->oa_status);
     free(p->license_info);
     free(p->landing_url);
     free(p->pdf_url);
+    free(p->fulltext_xml_url);
+    free(p->inline_full_text);
     free(p->indexing_status);
     free(p->local_paper_id);
     memset(p, 0, sizeof(*p));
@@ -744,6 +749,308 @@ int st_parse_arxiv_atom_xml(const char *xml_text, StDiscoveredPaper **out_list, 
 }
 
 /* ============================================================================
+ * 4A. CORE API v3 & Europe PMC REST API Parsers
+ * ============================================================================ */
+
+int st_parse_core_works_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est) {
+    *out_list = NULL;
+    *out_count = 0;
+    if (out_total_est) *out_total_est = 0;
+    if (!json_text || !*json_text) return -1;
+
+    cJSON *root = cJSON_Parse(json_text);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    const cJSON *th = cJSON_GetObjectItemCaseSensitive(root, "totalHits");
+    if (out_total_est && cJSON_IsNumber(th)) *out_total_est = (size_t)th->valuedouble;
+
+    const cJSON *results = cJSON_GetObjectItemCaseSensitive(root, "results");
+    if (!cJSON_IsArray(results)) {
+        cJSON_Delete(root);
+        return 0;
+    }
+
+    int n = cJSON_GetArraySize(results);
+    if (n <= 0) {
+        cJSON_Delete(root);
+        return 0;
+    }
+
+    StDiscoveredPaper *arr = (StDiscoveredPaper *)calloc((size_t)n, sizeof(StDiscoveredPaper));
+    if (!arr) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    size_t valid = 0;
+    for (int i = 0; i < n; i++) {
+        const cJSON *it = cJSON_GetArrayItem(results, i);
+        const char *title = jstr(it, "title");
+        if (!title || !*title) continue;
+
+        StDiscoveredPaper *p = &arr[valid];
+        p->provider = st_strdup("core");
+        p->title = st_strdup(title);
+
+        const cJSON *id_it = cJSON_GetObjectItemCaseSensitive(it, "id");
+        if (cJSON_IsNumber(id_it)) {
+            char cid[64];
+            snprintf(cid, sizeof(cid), "%.0f", id_it->valuedouble);
+            p->core_id = st_strdup(cid);
+            char lurl[128];
+            snprintf(lurl, sizeof(lurl), "https://core.ac.uk/works/%s", cid);
+            p->landing_url = st_strdup(lurl);
+        } else if (cJSON_IsString(id_it) && id_it->valuestring) {
+            p->core_id = st_strdup(id_it->valuestring);
+        }
+
+        const char *raw_doi = jstr(it, "doi");
+        if (raw_doi) {
+            char nd[256];
+            st_normalize_doi(raw_doi, nd, sizeof(nd));
+            if (nd[0]) p->doi = st_strdup(nd);
+        }
+        const char *aid = jstr(it, "arxivId");
+        if (aid) {
+            char clean_a[64], err_a[64];
+            if (st_validate_arxiv_input(aid, clean_a, sizeof(clean_a), err_a, sizeof(err_a)) == 0) {
+                p->arxiv_id = st_strdup(clean_a);
+            }
+        }
+
+        const cJSON *yr = cJSON_GetObjectItemCaseSensitive(it, "yearPublished");
+        if (cJSON_IsNumber(yr) && yr->valueint >= 1800 && yr->valueint <= 2100) {
+            p->has_year = 1;
+            p->year = yr->valueint;
+        }
+
+        if (jstr(it, "abstract")) p->abstract_text = st_strdup(jstr(it, "abstract"));
+
+        const cJSON *jarr = cJSON_GetObjectItemCaseSensitive(it, "journals");
+        if (cJSON_IsArray(jarr) && cJSON_GetArraySize(jarr) > 0) {
+            const char *jt = jstr(cJSON_GetArrayItem(jarr, 0), "title");
+            if (jt) p->venue = st_strdup(jt);
+        } else if (jstr(it, "publisher")) {
+            p->venue = st_strdup(jstr(it, "publisher"));
+        }
+
+        p->authors_array = cJSON_CreateArray();
+        char abuf[2048] = {0};
+        const cJSON *auths = cJSON_GetObjectItemCaseSensitive(it, "authors");
+        if (cJSON_IsArray(auths)) {
+            int an = cJSON_GetArraySize(auths);
+            for (int j = 0; j < an && j < 20; j++) {
+                const char *nm = jstr(cJSON_GetArrayItem(auths, j), "name");
+                if (nm) {
+                    cJSON_AddItemToArray(p->authors_array, cJSON_CreateString(nm));
+                    if (abuf[0]) strncat(abuf, ", ", sizeof(abuf) - strlen(abuf) - 1);
+                    strncat(abuf, nm, sizeof(abuf) - strlen(abuf) - 1);
+                }
+            }
+        }
+        p->authors_csv = st_strdup(abuf[0] ? abuf : "Unknown Author");
+
+        const char *dl = jstr(it, "downloadUrl");
+        if (dl && strncmp(dl, "https://", 8) == 0) {
+            p->pdf_url = st_strdup(dl);
+            p->open_access = true;
+            p->oa_status = st_strdup("green");
+        }
+        if (!p->pdf_url) {
+            const cJSON *sfu = cJSON_GetObjectItemCaseSensitive(it, "sourceFulltextUrls");
+            if (cJSON_IsArray(sfu)) {
+                int sn = cJSON_GetArraySize(sfu);
+                for (int s = 0; s < sn; s++) {
+                    const cJSON *u = cJSON_GetArrayItem(sfu, s);
+                    if (cJSON_IsString(u) && u->valuestring && strncmp(u->valuestring, "https://", 8) == 0) {
+                        p->pdf_url = st_strdup(u->valuestring);
+                        p->open_access = true;
+                        p->oa_status = st_strdup("green");
+                        break;
+                    }
+                }
+            }
+        }
+        if (!p->pdf_url && p->arxiv_id) {
+            char apdf[160];
+            snprintf(apdf, sizeof(apdf), "https://arxiv.org/pdf/%s.pdf", p->arxiv_id);
+            p->pdf_url = st_strdup(apdf);
+            p->open_access = true;
+        }
+
+        /* CORE API v3 often includes verified extracted fullText directly */
+        const char *ft = jstr(it, "fullText");
+        if (ft && strlen(ft) >= 1200) {
+            p->inline_full_text = st_strdup(ft);
+            p->open_access = true;
+            if (!p->oa_status) p->oa_status = st_strdup("green");
+        }
+
+        p->license_info = st_strdup("CORE Open Access Aggregator (see source URL for license)");
+        p->full_text_available = (p->pdf_url != NULL || p->inline_full_text != NULL);
+        p->indexing_status = st_strdup(p->full_text_available ? "full_text_available" : "metadata_only");
+        p->relevance_score = 88.0 - (double)valid;
+        valid++;
+    }
+
+    cJSON_Delete(root);
+    *out_list = arr;
+    *out_count = valid;
+    return 0;
+}
+
+int st_parse_europe_pmc_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est) {
+    *out_list = NULL;
+    *out_count = 0;
+    if (out_total_est) *out_total_est = 0;
+    if (!json_text || !*json_text) return -1;
+
+    cJSON *root = cJSON_Parse(json_text);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    const cJSON *hc = cJSON_GetObjectItemCaseSensitive(root, "hitCount");
+    if (out_total_est && cJSON_IsNumber(hc)) *out_total_est = (size_t)hc->valuedouble;
+
+    const cJSON *rl = cJSON_GetObjectItemCaseSensitive(root, "resultList");
+    const cJSON *results = rl ? cJSON_GetObjectItemCaseSensitive(rl, "result") : NULL;
+    if (!cJSON_IsArray(results)) {
+        cJSON_Delete(root);
+        return 0;
+    }
+
+    int n = cJSON_GetArraySize(results);
+    if (n <= 0) {
+        cJSON_Delete(root);
+        return 0;
+    }
+
+    StDiscoveredPaper *arr = (StDiscoveredPaper *)calloc((size_t)n, sizeof(StDiscoveredPaper));
+    if (!arr) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    size_t valid = 0;
+    for (int i = 0; i < n; i++) {
+        const cJSON *it = cJSON_GetArrayItem(results, i);
+        const char *title = jstr(it, "title");
+        if (!title || !*title) continue;
+
+        StDiscoveredPaper *p = &arr[valid];
+        p->provider = st_strdup("europe_pmc");
+        char clean_t[1024];
+        strip_html_tags(title, clean_t, sizeof(clean_t));
+        p->title = st_strdup(clean_t[0] ? clean_t : title);
+
+        const char *pmcid = jstr(it, "pmcid");
+        if (pmcid) p->pmcid = st_strdup(pmcid);
+
+        const char *raw_doi = jstr(it, "doi");
+        if (raw_doi) {
+            char nd[256];
+            st_normalize_doi(raw_doi, nd, sizeof(nd));
+            if (nd[0]) p->doi = st_strdup(nd);
+        }
+
+        const char *py = jstr(it, "pubYear");
+        if (py) {
+            int y = atoi(py);
+            if (y >= 1800 && y <= 2100) { p->has_year = 1; p->year = y; }
+        }
+
+        const char *jtitle = jstr(it, "journalTitle");
+        if (!jtitle) {
+            const cJSON *ji = cJSON_GetObjectItemCaseSensitive(it, "journalInfo");
+            const cJSON *jo = ji ? cJSON_GetObjectItemCaseSensitive(ji, "journal") : NULL;
+            if (jo) jtitle = jstr(jo, "title");
+        }
+        if (jtitle) p->venue = st_strdup(jtitle);
+
+        const char *abs_raw = jstr(it, "abstractText");
+        if (abs_raw) {
+            char clean_a[4096];
+            strip_html_tags(abs_raw, clean_a, sizeof(clean_a));
+            if (clean_a[0]) p->abstract_text = st_strdup(clean_a);
+        }
+
+        p->authors_array = cJSON_CreateArray();
+        char abuf[2048] = {0};
+        const cJSON *al = cJSON_GetObjectItemCaseSensitive(it, "authorList");
+        const cJSON *aarr = al ? cJSON_GetObjectItemCaseSensitive(al, "author") : NULL;
+        if (cJSON_IsArray(aarr)) {
+            int an = cJSON_GetArraySize(aarr);
+            for (int j = 0; j < an && j < 20; j++) {
+                const char *fn = jstr(cJSON_GetArrayItem(aarr, j), "fullName");
+                if (fn) {
+                    cJSON_AddItemToArray(p->authors_array, cJSON_CreateString(fn));
+                    if (abuf[0]) strncat(abuf, ", ", sizeof(abuf) - strlen(abuf) - 1);
+                    strncat(abuf, fn, sizeof(abuf) - strlen(abuf) - 1);
+                }
+            }
+        } else if (jstr(it, "authorString")) {
+            snprintf(abuf, sizeof(abuf), "%s", jstr(it, "authorString"));
+            cJSON_AddItemToArray(p->authors_array, cJSON_CreateString(abuf));
+        }
+        p->authors_csv = st_strdup(abuf[0] ? abuf : "Unknown Author");
+
+        const char *is_oa = jstr(it, "isOpenAccess");
+        p->open_access = (is_oa && (strcasecmp(is_oa, "Y") == 0));
+        if (p->open_access) p->oa_status = st_strdup("gold");
+
+        if (pmcid && pmcid[0]) {
+            char lurl[160];
+            snprintf(lurl, sizeof(lurl), "https://europepmc.org/article/PMC/%s", pmcid);
+            p->landing_url = st_strdup(lurl);
+            if (p->open_access) {
+                char xurl[256];
+                snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", pmcid);
+                p->fulltext_xml_url = st_strdup(xurl);
+            }
+        } else if (p->doi) {
+            char durl[320];
+            snprintf(durl, sizeof(durl), "https://doi.org/%s", p->doi);
+            p->landing_url = st_strdup(durl);
+        }
+
+        /* Also scan fullTextUrlList for direct HTTPS OA PDF links */
+        const cJSON *ftul = cJSON_GetObjectItemCaseSensitive(it, "fullTextUrlList");
+        const cJSON *ftarr = ftul ? cJSON_GetObjectItemCaseSensitive(ftul, "fullTextUrl") : NULL;
+        if (cJSON_IsArray(ftarr)) {
+            int fn = cJSON_GetArraySize(ftarr);
+            for (int f = 0; f < fn; f++) {
+                const cJSON *fu = cJSON_GetArrayItem(ftarr, f);
+                const char *avail = jstr(fu, "availabilityCode");
+                const char *style = jstr(fu, "documentStyle");
+                const char *u = jstr(fu, "url");
+                if (u && strncmp(u, "https://", 8) == 0 && avail && strcasecmp(avail, "OA") == 0) {
+                    p->open_access = true;
+                    if (style && strcasecmp(style, "pdf") == 0 && !p->pdf_url) {
+                        p->pdf_url = st_strdup(u);
+                    }
+                }
+            }
+        }
+
+        p->license_info = st_strdup(p->open_access ? "Europe PMC Open Access (see article XML/URL for license)" : "Restricted");
+        p->full_text_available = (p->fulltext_xml_url != NULL || p->pdf_url != NULL);
+        p->indexing_status = st_strdup(p->full_text_available ? "full_text_available" : "metadata_only");
+        p->relevance_score = 89.0 - (double)valid;
+        valid++;
+    }
+
+    cJSON_Delete(root);
+    *out_list = arr;
+    *out_count = valid;
+    return 0;
+}
+
+/* ============================================================================
  * 4. Semantic Scholar & Unpaywall JSON Parsers (Optional Providers)
  * ============================================================================ */
 
@@ -1033,14 +1340,19 @@ static void merge_candidate_into(StDiscoveredPaper *dst, StDiscoveredPaper *src)
     if (!dst->openalex_id && src->openalex_id) { dst->openalex_id = src->openalex_id; src->openalex_id = NULL; }
     if (!dst->arxiv_id && src->arxiv_id) { dst->arxiv_id = src->arxiv_id; src->arxiv_id = NULL; }
     if (!dst->semantic_scholar_id && src->semantic_scholar_id) { dst->semantic_scholar_id = src->semantic_scholar_id; src->semantic_scholar_id = NULL; }
+    if (!dst->pmcid && src->pmcid) { dst->pmcid = src->pmcid; src->pmcid = NULL; }
+    if (!dst->core_id && src->core_id) { dst->core_id = src->core_id; src->core_id = NULL; }
+    if (!dst->subject && src->subject) { dst->subject = src->subject; src->subject = NULL; }
     if (!dst->abstract_text && src->abstract_text) { dst->abstract_text = src->abstract_text; src->abstract_text = NULL; }
     if (!dst->venue && src->venue) { dst->venue = src->venue; src->venue = NULL; }
     if (!dst->license_info && src->license_info) { dst->license_info = src->license_info; src->license_info = NULL; }
     if (!dst->pdf_url && src->pdf_url) { dst->pdf_url = src->pdf_url; src->pdf_url = NULL; }
+    if (!dst->fulltext_xml_url && src->fulltext_xml_url) { dst->fulltext_xml_url = src->fulltext_xml_url; src->fulltext_xml_url = NULL; }
+    if (!dst->inline_full_text && src->inline_full_text) { dst->inline_full_text = src->inline_full_text; src->inline_full_text = NULL; }
     if (!dst->landing_url && src->landing_url) { dst->landing_url = src->landing_url; src->landing_url = NULL; }
     if (!dst->has_year && src->has_year) { dst->has_year = 1; dst->year = src->year; }
     if (src->open_access) dst->open_access = true;
-    if (dst->pdf_url && dst->pdf_url[0]) {
+    if ((dst->pdf_url && dst->pdf_url[0]) || (dst->fulltext_xml_url && dst->fulltext_xml_url[0]) || dst->inline_full_text) {
         dst->full_text_available = true;
         if (!dst->local_paper_id) {
             free(dst->indexing_status);
@@ -1066,6 +1378,8 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count) {
         char k_doi[280] = {0};
         char k_oa[128] = {0};
         char k_ax[80] = {0};
+        char k_pmc[64] = {0};
+        char k_core[64] = {0};
         char k_ty[240] = {0};
 
         if (papers[i].doi && papers[i].doi[0]) {
@@ -1079,6 +1393,12 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count) {
         if (papers[i].arxiv_id && papers[i].arxiv_id[0]) {
             strip_arxiv_version(papers[i].arxiv_id, k_ax, sizeof(k_ax));
         }
+        if (papers[i].pmcid && papers[i].pmcid[0]) {
+            snprintf(k_pmc, sizeof(k_pmc), "pmc:%s", papers[i].pmcid);
+        }
+        if (papers[i].core_id && papers[i].core_id[0]) {
+            snprintf(k_core, sizeof(k_core), "core:%s", papers[i].core_id);
+        }
         build_title_year_key(papers[i].title, papers[i].has_year, papers[i].year, k_ty, sizeof(k_ty));
 
         size_t match_idx = 0;
@@ -1087,6 +1407,8 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count) {
         if (k_doi[0] && dedupe_lookup(&map, k_doi, &match_idx)) matched = true;
         else if (k_oa[0] && dedupe_lookup(&map, k_oa, &match_idx)) matched = true;
         else if (k_ax[0] && dedupe_lookup(&map, k_ax, &match_idx)) matched = true;
+        else if (k_pmc[0] && dedupe_lookup(&map, k_pmc, &match_idx)) matched = true;
+        else if (k_core[0] && dedupe_lookup(&map, k_core, &match_idx)) matched = true;
         /* Secondary title + year candidate matching */
         else if (k_ty[0] && dedupe_lookup(&map, k_ty, &match_idx)) matched = true;
 
@@ -1097,6 +1419,8 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count) {
             if (k_doi[0]) dedupe_put(&map, k_doi, match_idx);
             if (k_oa[0]) dedupe_put(&map, k_oa, match_idx);
             if (k_ax[0]) dedupe_put(&map, k_ax, match_idx);
+            if (k_pmc[0]) dedupe_put(&map, k_pmc, match_idx);
+            if (k_core[0]) dedupe_put(&map, k_core, match_idx);
             if (k_ty[0]) dedupe_put(&map, k_ty, match_idx);
         } else {
             if (write_idx != i) {
@@ -1106,6 +1430,8 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count) {
             if (k_doi[0]) dedupe_put(&map, k_doi, write_idx);
             if (k_oa[0]) dedupe_put(&map, k_oa, write_idx);
             if (k_ax[0]) dedupe_put(&map, k_ax, write_idx);
+            if (k_pmc[0]) dedupe_put(&map, k_pmc, write_idx);
+            if (k_core[0]) dedupe_put(&map, k_core, write_idx);
             if (k_ty[0]) dedupe_put(&map, k_ty, write_idx);
             write_idx++;
         }
@@ -1525,6 +1851,180 @@ static int query_semantic_scholar(
     return prc;
 }
 
+static int query_core(
+    StRepository *repo,
+    const StSearchRequest *req,
+    const StOnlineConfig *cfg,
+    const volatile int *cancel_flag,
+    StDiscoveredPaper **out_list,
+    size_t *out_cnt,
+    size_t *out_est,
+    char *warn_buf,
+    size_t warn_sz
+) {
+    *out_list = NULL;
+    *out_cnt = 0;
+    *out_est = 0;
+
+    int per_page = req->per_page > 0 ? req->per_page : 10;
+    if (per_page > 50) per_page = 50;
+    int page = req->page > 0 ? req->page : 1;
+    int offset = (page - 1) * per_page;
+
+    char qexpr[768];
+    if (req->field && strcmp(req->field, "doi") == 0) {
+        char nd[256];
+        st_normalize_doi(req->query, nd, sizeof(nd));
+        snprintf(qexpr, sizeof(qexpr), "doi:\"%s\"", nd);
+    } else if (req->field && strcmp(req->field, "title") == 0) {
+        snprintf(qexpr, sizeof(qexpr), "title:(%s)", req->query);
+    } else if (req->field && strcmp(req->field, "author") == 0) {
+        snprintf(qexpr, sizeof(qexpr), "authors:(%s)", req->query);
+    } else {
+        snprintf(qexpr, sizeof(qexpr), "%s", req->query);
+    }
+
+    if (req->year_from > 0) {
+        char yb[48];
+        snprintf(yb, sizeof(yb), " AND yearPublished>=%d", req->year_from);
+        strncat(qexpr, yb, sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+    if (req->year_to > 0) {
+        char yb[48];
+        snprintf(yb, sizeof(yb), " AND yearPublished<=%d", req->year_to);
+        strncat(qexpr, yb, sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+    if (req->open_access_only) {
+        strncat(qexpr, " AND _exists_:downloadUrl", sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+
+    char *enc_q = st_url_encode(qexpr);
+    char url[1536];
+    snprintf(url, sizeof(url),
+             "https://api.core.ac.uk/v3/search/works/?q=%s&limit=%d&offset=%d",
+             enc_q ? enc_q : "", per_page, offset);
+    free(enc_q);
+
+    char ckey_hash[65];
+    st_sha256_hex(url, strlen(url), ckey_hash);
+    char cache_key[96];
+    snprintf(cache_key, sizeof(cache_key), "core:%s", ckey_hash);
+
+    if (repo) {
+        char *cached = st_repo_cache_get(repo, cache_key);
+        if (cached) {
+            int prc = st_parse_core_works_json(cached, out_list, out_cnt, out_est);
+            free(cached);
+            return prc;
+        }
+    }
+
+    char hdr[320] = {0};
+    if (cfg->core_api_key[0]) {
+        snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s", cfg->core_api_key);
+    }
+
+    StHttpResponse hresp;
+    int tsec = req->timeout_sec > 0 ? req->timeout_sec : cfg->per_request_timeout_sec;
+    int rc = st_http_get(url, "core", hdr[0] ? hdr : NULL, 8U * 1024U * 1024U, tsec, 1, cancel_flag, &hresp);
+    if (rc != 0 || !hresp.body) {
+        if (warn_buf && warn_sz > 0) {
+            snprintf(warn_buf, warn_sz, "CORE: %s", hresp.error[0] ? hresp.error : "request failed");
+        }
+        st_http_response_free(&hresp);
+        return -1;
+    }
+
+    if (repo) st_repo_cache_put(repo, cache_key, "core", (const char *)hresp.body, 1800);
+    int prc = st_parse_core_works_json((const char *)hresp.body, out_list, out_cnt, out_est);
+    st_http_response_free(&hresp);
+    return prc;
+}
+
+static int query_europe_pmc(
+    StRepository *repo,
+    const StSearchRequest *req,
+    const StOnlineConfig *cfg,
+    const volatile int *cancel_flag,
+    StDiscoveredPaper **out_list,
+    size_t *out_cnt,
+    size_t *out_est,
+    char *warn_buf,
+    size_t warn_sz
+) {
+    *out_list = NULL;
+    *out_cnt = 0;
+    *out_est = 0;
+
+    int per_page = req->per_page > 0 ? req->per_page : 10;
+    if (per_page > 100) per_page = 100;
+    int page = req->page > 0 ? req->page : 1;
+
+    char qexpr[768];
+    if (req->field && strcmp(req->field, "doi") == 0) {
+        char nd[256];
+        st_normalize_doi(req->query, nd, sizeof(nd));
+        snprintf(qexpr, sizeof(qexpr), "DOI:\"%s\"", nd);
+    } else if (req->field && strcmp(req->field, "title") == 0) {
+        snprintf(qexpr, sizeof(qexpr), "TITLE:\"%s\"", req->query);
+    } else if (req->field && strcmp(req->field, "author") == 0) {
+        snprintf(qexpr, sizeof(qexpr), "AUTH:\"%s\"", req->query);
+    } else {
+        snprintf(qexpr, sizeof(qexpr), "(%s)", req->query);
+    }
+
+    if (req->open_access_only) {
+        strncat(qexpr, " AND OPEN_ACCESS:y AND HAS_FT:y", sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+    if (req->year_from > 0 || req->year_to > 0) {
+        int yf = req->year_from > 0 ? req->year_from : 1900;
+        int yt = req->year_to > 0 ? req->year_to : 2030;
+        char yb[64];
+        snprintf(yb, sizeof(yb), " AND PUB_YEAR:[%d TO %d]", yf, yt);
+        strncat(qexpr, yb, sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+    if (req->sort && strcmp(req->sort, "year") == 0) {
+        strncat(qexpr, " sort_date:y", sizeof(qexpr) - strlen(qexpr) - 1);
+    }
+
+    char *enc_q = st_url_encode(qexpr);
+    char url[1536];
+    snprintf(url, sizeof(url),
+             "https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=%s&format=json&resultType=core&pageSize=%d&page=%d",
+             enc_q ? enc_q : "", per_page, page);
+    free(enc_q);
+
+    char ckey_hash[65];
+    st_sha256_hex(url, strlen(url), ckey_hash);
+    char cache_key[96];
+    snprintf(cache_key, sizeof(cache_key), "epmc:%s", ckey_hash);
+
+    if (repo) {
+        char *cached = st_repo_cache_get(repo, cache_key);
+        if (cached) {
+            int prc = st_parse_europe_pmc_json(cached, out_list, out_cnt, out_est);
+            free(cached);
+            return prc;
+        }
+    }
+
+    StHttpResponse hresp;
+    int tsec = req->timeout_sec > 0 ? req->timeout_sec : (cfg->per_request_timeout_sec < 10 ? cfg->per_request_timeout_sec : 10);
+    int rc = st_http_get(url, "europe_pmc", NULL, 4U * 1024U * 1024U, tsec, 1, cancel_flag, &hresp);
+    if (rc != 0 || !hresp.body) {
+        if (warn_buf && warn_sz > 0) {
+            snprintf(warn_buf, warn_sz, "Europe PMC: %s", hresp.error[0] ? hresp.error : "request failed");
+        }
+        st_http_response_free(&hresp);
+        return -1;
+    }
+
+    if (repo) st_repo_cache_put(repo, cache_key, "europe_pmc", (const char *)hresp.body, 1800);
+    int prc = st_parse_europe_pmc_json((const char *)hresp.body, out_list, out_cnt, out_est);
+    st_http_response_free(&hresp);
+    return prc;
+}
+
 static int compare_discovered_relevance(const void *a, const void *b, void *ctx) {
     bool sort_by_year = ctx && (*(const bool *)ctx);
     const StDiscoveredPaper *pa = (const StDiscoveredPaper *)a;
@@ -1548,6 +2048,8 @@ static void enrich_local_status(StRepository *repo, StDiscoveredPaper *p) {
     if (p->doi) rec = st_repo_find_by_doi(repo, p->doi);
     if (!rec && p->openalex_id) rec = st_repo_find_by_openalex_id(repo, p->openalex_id);
     if (!rec && p->arxiv_id) rec = st_repo_find_by_arxiv_id(repo, p->arxiv_id);
+    if (!rec && p->pmcid) rec = st_repo_find_by_pmcid(repo, p->pmcid);
+    if (!rec && p->core_id) rec = st_repo_find_by_core_id(repo, p->core_id);
     if (!rec && p->landing_url) rec = st_repo_find_by_source_url(repo, p->landing_url);
     if (!rec && p->title) rec = st_repo_find_by_title_year(repo, p->title, p->has_year, p->year);
 
@@ -1574,7 +2076,7 @@ int st_academic_search(
     st_load_online_config(&cfg);
 
     int page = req->page > 0 ? req->page : 1;
-    int per_page = (req->per_page > 0 && req->per_page <= 25) ? req->per_page : 10;
+    int per_page = (req->per_page > 0 && req->per_page <= 50) ? req->per_page : 10;
     out_resp->page = page;
     out_resp->per_page = per_page;
 
@@ -1582,6 +2084,9 @@ int st_academic_search(
     bool run_openalex = (strcmp(prov, "all") == 0 || strcmp(prov, "openalex") == 0);
     bool run_crossref = (strcmp(prov, "all") == 0 || strcmp(prov, "crossref") == 0);
     bool run_arxiv = (strcmp(prov, "all") == 0 || strcmp(prov, "arxiv") == 0);
+    bool run_core = (strcmp(prov, "core") == 0) ||
+                    (strcmp(prov, "all") == 0 && cfg.core_api_key[0] != '\0');
+    bool run_epmc = (strcmp(prov, "europe_pmc") == 0);
     bool run_s2 = (strcmp(prov, "semantic_scholar") == 0) ||
                   (strcmp(prov, "all") == 0 && cfg.semantic_scholar_api_key[0] != '\0');
 
@@ -1636,7 +2141,39 @@ int st_academic_search(
         }
     }
 
-    /* 4. Semantic Scholar (optional) */
+    /* 4. CORE API v3 */
+    if (run_core && !(cancel_flag && *cancel_flag)) {
+        add_str_list(&out_resp->providers_searched, &out_resp->providers_searched_count, "core");
+        StDiscoveredPaper *lst = NULL;
+        size_t cnt = 0, est = 0;
+        char warn[256] = {0};
+        if (query_core(repo, req, &cfg, cancel_flag, &lst, &cnt, &est, warn, sizeof(warn)) == 0) {
+            out_resp->total_raw_candidates += cnt;
+            out_resp->estimated_catalog_total += est;
+            append_papers(&merged, &merged_cnt, &merged_cap, lst, cnt);
+        } else {
+            out_resp->incomplete = true;
+            add_str_list(&out_resp->warnings, &out_resp->warnings_count, warn[0] ? warn : "CORE search failed.");
+        }
+    }
+
+    /* 5. Europe PMC REST API */
+    if (run_epmc && cfg.europe_pmc_enabled && !(cancel_flag && *cancel_flag)) {
+        add_str_list(&out_resp->providers_searched, &out_resp->providers_searched_count, "europe_pmc");
+        StDiscoveredPaper *lst = NULL;
+        size_t cnt = 0, est = 0;
+        char warn[256] = {0};
+        if (query_europe_pmc(repo, req, &cfg, cancel_flag, &lst, &cnt, &est, warn, sizeof(warn)) == 0) {
+            out_resp->total_raw_candidates += cnt;
+            out_resp->estimated_catalog_total += est;
+            append_papers(&merged, &merged_cnt, &merged_cap, lst, cnt);
+        } else {
+            out_resp->incomplete = true;
+            add_str_list(&out_resp->warnings, &out_resp->warnings_count, warn[0] ? warn : "Europe PMC search failed.");
+        }
+    }
+
+    /* 6. Semantic Scholar (optional) */
     if (run_s2 && !(cancel_flag && *cancel_flag)) {
         add_str_list(&out_resp->providers_searched, &out_resp->providers_searched_count, "semantic_scholar");
         StDiscoveredPaper *lst = NULL;
@@ -1713,6 +2250,12 @@ cJSON *st_discovered_paper_to_json(const StDiscoveredPaper *p) {
     else cJSON_AddNullToObject(o, "arxiv_id");
     if (p->semantic_scholar_id) cJSON_AddStringToObject(o, "semantic_scholar_id", p->semantic_scholar_id);
     else cJSON_AddNullToObject(o, "semantic_scholar_id");
+    if (p->pmcid) cJSON_AddStringToObject(o, "pmcid", p->pmcid);
+    else cJSON_AddNullToObject(o, "pmcid");
+    if (p->core_id) cJSON_AddStringToObject(o, "core_id", p->core_id);
+    else cJSON_AddNullToObject(o, "core_id");
+    if (p->subject) cJSON_AddStringToObject(o, "subject", p->subject);
+    else cJSON_AddNullToObject(o, "subject");
     if (p->venue) cJSON_AddStringToObject(o, "venue", p->venue);
     else cJSON_AddNullToObject(o, "venue");
     cJSON_AddStringToObject(o, "provider", p->provider ? p->provider : "openalex");
@@ -1725,6 +2268,8 @@ cJSON *st_discovered_paper_to_json(const StDiscoveredPaper *p) {
     else cJSON_AddNullToObject(o, "landing_url");
     if (p->pdf_url) cJSON_AddStringToObject(o, "pdf_url", p->pdf_url);
     else cJSON_AddNullToObject(o, "pdf_url");
+    if (p->fulltext_xml_url) cJSON_AddStringToObject(o, "fulltext_xml_url", p->fulltext_xml_url);
+    else cJSON_AddNullToObject(o, "fulltext_xml_url");
     cJSON_AddBoolToObject(o, "full_text_available", p->full_text_available);
     cJSON_AddStringToObject(o, "indexing_status", p->indexing_status ? p->indexing_status : "metadata_only");
     if (p->local_paper_id) cJSON_AddStringToObject(o, "local_paper_id", p->local_paper_id);
@@ -1802,6 +2347,9 @@ int st_discovered_paper_from_json(const cJSON *obj, StDiscoveredPaper *out) {
     if (jstr(obj, "openalex_id")) out->openalex_id = st_strdup(jstr(obj, "openalex_id"));
     if (jstr(obj, "arxiv_id")) out->arxiv_id = st_strdup(jstr(obj, "arxiv_id"));
     if (jstr(obj, "semantic_scholar_id")) out->semantic_scholar_id = st_strdup(jstr(obj, "semantic_scholar_id"));
+    if (jstr(obj, "pmcid")) out->pmcid = st_strdup(jstr(obj, "pmcid"));
+    if (jstr(obj, "core_id")) out->core_id = st_strdup(jstr(obj, "core_id"));
+    if (jstr(obj, "subject")) out->subject = st_strdup(jstr(obj, "subject"));
     if (jstr(obj, "venue")) out->venue = st_strdup(jstr(obj, "venue"));
     out->provider = st_strdup(jstr(obj, "provider") ? jstr(obj, "provider") : "openalex");
     out->open_access = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(obj, "open_access"));
@@ -1809,7 +2357,8 @@ int st_discovered_paper_from_json(const cJSON *obj, StDiscoveredPaper *out) {
     if (jstr(obj, "license")) out->license_info = st_strdup(jstr(obj, "license"));
     if (jstr(obj, "landing_url")) out->landing_url = st_strdup(jstr(obj, "landing_url"));
     if (jstr(obj, "pdf_url")) out->pdf_url = st_strdup(jstr(obj, "pdf_url"));
-    out->full_text_available = (out->pdf_url != NULL || out->arxiv_id != NULL);
+    if (jstr(obj, "fulltext_xml_url")) out->fulltext_xml_url = st_strdup(jstr(obj, "fulltext_xml_url"));
+    out->full_text_available = (out->pdf_url != NULL || out->arxiv_id != NULL || out->fulltext_xml_url != NULL);
     out->indexing_status = st_strdup(out->full_text_available ? "full_text_available" : "metadata_only");
     return 0;
 }
@@ -1845,26 +2394,43 @@ cJSON *st_academic_providers_status_json(void) {
     cJSON_AddItemToArray(provs, p3);
 
     cJSON *p4 = cJSON_CreateObject();
-    cJSON_AddStringToObject(p4, "id", "unpaywall");
-    cJSON_AddStringToObject(p4, "name", "Unpaywall");
-    cJSON_AddStringToObject(p4, "role", "Optional DOI open-access full-text resolver");
-    cJSON_AddBoolToObject(p4, "enabled", cfg.unpaywall_email[0] != '\0');
-    cJSON_AddBoolToObject(p4, "email_configured", cfg.unpaywall_email[0] != '\0');
+    cJSON_AddStringToObject(p4, "id", "core");
+    cJSON_AddStringToObject(p4, "name", "CORE");
+    cJSON_AddStringToObject(p4, "role", "Open-access full-text aggregator (API v3)");
+    cJSON_AddBoolToObject(p4, "enabled", true);
+    cJSON_AddBoolToObject(p4, "api_key_configured", cfg.core_api_key[0] != '\0');
     cJSON_AddItemToArray(provs, p4);
 
     cJSON *p5 = cJSON_CreateObject();
-    cJSON_AddStringToObject(p5, "id", "semantic_scholar");
-    cJSON_AddStringToObject(p5, "name", "Semantic Scholar");
-    cJSON_AddStringToObject(p5, "role", "Optional academic graph search");
-    cJSON_AddBoolToObject(p5, "enabled", cfg.semantic_scholar_api_key[0] != '\0');
-    cJSON_AddBoolToObject(p5, "api_key_configured", cfg.semantic_scholar_api_key[0] != '\0');
+    cJSON_AddStringToObject(p5, "id", "europe_pmc");
+    cJSON_AddStringToObject(p5, "name", "Europe PMC");
+    cJSON_AddStringToObject(p5, "role", "Life sciences, medicine, biology & JATS XML full text");
+    cJSON_AddBoolToObject(p5, "enabled", cfg.europe_pmc_enabled);
+    cJSON_AddBoolToObject(p5, "api_key_configured", true);
     cJSON_AddItemToArray(provs, p5);
+
+    cJSON *p6 = cJSON_CreateObject();
+    cJSON_AddStringToObject(p6, "id", "unpaywall");
+    cJSON_AddStringToObject(p6, "name", "Unpaywall");
+    cJSON_AddStringToObject(p6, "role", "Optional DOI open-access full-text resolver");
+    cJSON_AddBoolToObject(p6, "enabled", cfg.unpaywall_email[0] != '\0');
+    cJSON_AddBoolToObject(p6, "email_configured", cfg.unpaywall_email[0] != '\0');
+    cJSON_AddItemToArray(provs, p6);
+
+    cJSON *p7 = cJSON_CreateObject();
+    cJSON_AddStringToObject(p7, "id", "semantic_scholar");
+    cJSON_AddStringToObject(p7, "name", "Semantic Scholar");
+    cJSON_AddStringToObject(p7, "role", "Optional academic graph search");
+    cJSON_AddBoolToObject(p7, "enabled", cfg.semantic_scholar_api_key[0] != '\0');
+    cJSON_AddBoolToObject(p7, "api_key_configured", cfg.semantic_scholar_api_key[0] != '\0');
+    cJSON_AddItemToArray(provs, p7);
 
     cJSON *limits = cJSON_AddObjectToObject(root, "defaults");
     cJSON_AddNumberToObject(limits, "max_queries", cfg.max_queries);
     cJSON_AddNumberToObject(limits, "max_candidates_per_query", cfg.max_candidates_per_query);
     cJSON_AddNumberToObject(limits, "max_downloads", cfg.max_downloads);
     cJSON_AddNumberToObject(limits, "max_disk_mb", cfg.max_disk_mb);
+    cJSON_AddNumberToObject(limits, "bulk_max_disk_mb", cfg.bulk_max_disk_mb);
     cJSON_AddNumberToObject(limits, "online_timeout_sec", cfg.online_timeout_sec);
     return root;
 }

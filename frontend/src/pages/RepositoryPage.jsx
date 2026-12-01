@@ -9,6 +9,7 @@ import {
   uploadReference,
 } from '../services/api';
 import { formatSourceTypeLabel } from '../components/HighlightPalette';
+import BulkImportPanel from '../components/BulkImportPanel';
 
 const STATUS_LABELS = {
   metadata_only: { text: 'Metadata only', cls: '' },
@@ -24,19 +25,40 @@ const PROVIDER_LABELS = {
   openalex: 'OpenAlex',
   crossref: 'Crossref',
   arxiv: 'arXiv',
+  core: 'CORE',
+  europe_pmc: 'Europe PMC',
   semantic_scholar: 'Semantic Scholar',
   local: 'Local',
 };
+
+const SUBJECT_OPTIONS = [
+  { id: '', label: 'All disciplines' },
+  { id: 'computer_science', label: 'Computer science' },
+  { id: 'artificial_intelligence', label: 'Artificial intelligence' },
+  { id: 'mathematics', label: 'Mathematics' },
+  { id: 'physics', label: 'Physics' },
+  { id: 'electrical_engineering', label: 'Electrical engineering' },
+  { id: 'mechanical_engineering', label: 'Mechanical engineering' },
+  { id: 'biology', label: 'Biology' },
+  { id: 'medicine', label: 'Medicine' },
+  { id: 'chemistry', label: 'Chemistry' },
+  { id: 'environmental_science', label: 'Environmental science' },
+];
+
+const INDEXED_PAGE_SIZE = 50;
 
 function getStatusInfo(status) {
   return STATUS_LABELS[status] || STATUS_LABELS.metadata_only;
 }
 
 export default function RepositoryPage({ stats, onCorpusChanged }) {
-  const [section, setSection] = useState('indexed'); // 'indexed' | 'discover'
+  const [section, setSection] = useState('indexed'); // 'indexed' | 'discover' | 'bulk'
 
   // Indexed papers state
   const [papers, setPapers] = useState([]);
+  const [totalPapersCount, setTotalPapersCount] = useState(0);
+  const [indexedPage, setIndexedPage] = useState(1);
+  const [subjectFilter, setSubjectFilter] = useState('');
   const [search, setSearch] = useState('');
   const [loadingList, setLoadingList] = useState(true);
   const [activePanel, setActivePanel] = useState(null); // null | 'upload' | 'import'
@@ -75,11 +97,18 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
 
   const [feedback, setFeedback] = useState(null); // { type: 'error' | 'success', text }
 
-  async function loadPapers(query = search) {
+  async function loadPapers(query = search, page = indexedPage, subj = subjectFilter) {
     setLoadingList(true);
     try {
-      const data = await fetchReferences(query);
-      setPapers(data.papers || []);
+      const offset = Math.max(0, (page - 1) * INDEXED_PAGE_SIZE);
+      const data = await fetchReferences(query, {
+        limit: INDEXED_PAGE_SIZE,
+        offset,
+        subject: subj || undefined,
+      });
+      const list = data.papers || [];
+      setPapers(list);
+      setTotalPapersCount(typeof data.total === 'number' ? data.total : list.length);
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -88,7 +117,7 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
   }
 
   useEffect(() => {
-    loadPapers('');
+    loadPapers('', 1, '');
     fetchDiscoverProviders()
       .then((info) => setProviderInfo(info))
       .catch(() => {});
@@ -96,12 +125,26 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
 
   function handleSearchSubmit(e) {
     e.preventDefault();
-    loadPapers(search);
+    setIndexedPage(1);
+    loadPapers(search, 1, subjectFilter);
   }
 
   function handleClearSearch() {
     setSearch('');
-    loadPapers('');
+    setSubjectFilter('');
+    setIndexedPage(1);
+    loadPapers('', 1, '');
+  }
+
+  function handleSubjectChange(nextSubj) {
+    setSubjectFilter(nextSubj);
+    setIndexedPage(1);
+    loadPapers(search, 1, nextSubj);
+  }
+
+  function handleIndexedPageChange(nextPage) {
+    setIndexedPage(nextPage);
+    loadPapers(search, nextPage, subjectFilter);
   }
 
   async function runDiscover(pageNum = 1) {
@@ -315,16 +358,19 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
         )}
       </div>
 
-      {/* Repository Top-Level Sections: Indexed papers | Discover papers */}
+      {/* Repository Top-Level Sections: Indexed papers | Discover papers | Bulk import */}
       <div className="tab-bar" role="tablist" aria-label="Repository sections">
         <button
           type="button"
           role="tab"
           aria-selected={section === 'indexed'}
           className={`tab-btn ${section === 'indexed' ? 'active' : ''}`}
-          onClick={() => setSection('indexed')}
+          onClick={() => {
+            setSection('indexed');
+            loadPapers(search, indexedPage, subjectFilter);
+          }}
         >
-          Indexed papers {stats ? `(${stats.total_papers})` : ''}
+          Indexed papers {stats ? `(${stats.total_papers.toLocaleString()})` : ''}
         </button>
         <button
           type="button"
@@ -334,6 +380,15 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
           onClick={() => setSection('discover')}
         >
           Discover papers
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={section === 'bulk'}
+          className={`tab-btn ${section === 'bulk' ? 'active' : ''}`}
+          onClick={() => setSection('bulk')}
+        >
+          Bulk import
         </button>
       </div>
 
@@ -550,10 +605,23 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search title, author, year, or DOI…"
               />
+              <select
+                aria-label="Filter by discipline"
+                className="select"
+                style={{ width: 190, flex: '0 0 auto' }}
+                value={subjectFilter}
+                onChange={(e) => handleSubjectChange(e.target.value)}
+              >
+                {SUBJECT_OPTIONS.map((opt) => (
+                  <option key={opt.id || 'all'} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
               <button type="submit" className="btn btn-secondary">
                 Search
               </button>
-              {search && (
+              {(search || subjectFilter) && (
                 <button
                   type="button"
                   className="btn btn-secondary"
@@ -563,9 +631,35 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
                 </button>
               )}
             </form>
-            <span style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
-              Showing {papers.length} locally indexed {papers.length === 1 ? 'paper' : 'papers'}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                Showing {papers.length} of {totalPapersCount.toLocaleString()} locally indexed{' '}
+                {totalPapersCount === 1 ? 'paper' : 'papers'}
+              </span>
+              {totalPapersCount > INDEXED_PAGE_SIZE && (
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={loadingList || indexedPage <= 1}
+                    onClick={() => handleIndexedPageChange(indexedPage - 1)}
+                  >
+                    Prev
+                  </button>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', alignSelf: 'center' }}>
+                    Page {indexedPage} / {Math.ceil(totalPapersCount / INDEXED_PAGE_SIZE)}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={loadingList || indexedPage * INDEXED_PAGE_SIZE >= totalPapersCount}
+                    onClick={() => handleIndexedPageChange(indexedPage + 1)}
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Indexed Research Paper Table */}
@@ -659,12 +753,14 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
             </div>
           )}
         </>
+      ) : section === 'bulk' ? (
+        <BulkImportPanel onCorpusChanged={onCorpusChanged} />
       ) : (
         /* Discover Papers Section */
         <div data-testid="discover-papers-section">
           <div className="notice" style={{ marginBottom: 16 }}>
             <strong>Catalog scope:</strong> Global discovery queries external academic metadata
-            databases (OpenAlex, arXiv, Crossref
+            databases (OpenAlex, arXiv, Crossref, CORE, Europe PMC
             {providerInfo?.providers?.some((p) => p.id === 'semantic_scholar' && p.enabled)
               ? ', Semantic Scholar'
               : ''}
@@ -725,6 +821,8 @@ export default function RepositoryPage({ stats, onCorpusChanged }) {
                     <option value="all">All active providers</option>
                     <option value="openalex">OpenAlex (primary)</option>
                     <option value="arxiv">arXiv (open-access PDFs)</option>
+                    <option value="core">CORE (open-access repositories)</option>
+                    <option value="europe_pmc">Europe PMC (biomedical XML/PDF)</option>
                     <option value="crossref">Crossref (DOI metadata)</option>
                     <option value="semantic_scholar">Semantic Scholar</option>
                   </select>

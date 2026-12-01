@@ -6,14 +6,18 @@
 
 typedef struct {
     char openalex_api_key[256];
+    char core_api_key[256];
     char contact_email[256];
     char unpaywall_email[256];
     char crossref_mailto[256];
     char semantic_scholar_api_key[256];
+    bool europe_pmc_enabled;
     int max_queries;
     int max_candidates_per_query;
     int max_downloads;
     int max_disk_mb;
+    int bulk_max_disk_mb;
+    int bulk_workers;
     int online_timeout_sec;
     int per_request_timeout_sec;
     size_t max_download_bytes;

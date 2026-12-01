@@ -400,4 +400,100 @@ describe('ScholarTrace V2 Features', () => {
       await screen.findByText(/Please confirm consent before sending extracted keywords/i)
     ).toBeInTheDocument();
   });
+
+  it('renders Bulk import tab on RepositoryPage with presets, 10 disciplines, controls, and live telemetry', async () => {
+    global.fetch = vi.fn(async (url) => {
+      const u = String(url);
+      if (u.includes('/api/references')) {
+        return { ok: true, json: async () => ({ total: 15, papers: [] }) };
+      }
+      if (u.includes('/api/discover/providers')) {
+        return { ok: true, json: async () => ({ providers: [], defaults: {} }) };
+      }
+      if (u.includes('/api/bulk-import/meta')) {
+        return {
+          ok: true,
+          json: async () => ({
+            preset_targets: [100, 500, 1000, 5000, 10000],
+            subjects: [
+              { id: 'computer_science', label: 'Computer science' },
+              { id: 'artificial_intelligence', label: 'Artificial intelligence' },
+              { id: 'mathematics', label: 'Mathematics' },
+              { id: 'physics', label: 'Physics' },
+              { id: 'electrical_engineering', label: 'Electrical engineering' },
+              { id: 'mechanical_engineering', label: 'Mechanical engineering' },
+              { id: 'biology', label: 'Biology' },
+              { id: 'medicine', label: 'Medicine' },
+              { id: 'chemistry', label: 'Chemistry' },
+              { id: 'environmental_science', label: 'Environmental science' },
+            ],
+            providers: [
+              { id: 'arxiv', name: 'arXiv', enabled: true },
+              { id: 'openalex', name: 'OpenAlex', enabled: true },
+              { id: 'core', name: 'CORE', enabled: true },
+              { id: 'europe_pmc', name: 'Europe PMC', enabled: true },
+              { id: 'crossref', name: 'Crossref', enabled: true },
+            ],
+            storage: { db_size_bytes: 5500000, total_storage_bytes: 20000000, process_rss_kb: 24576 },
+          }),
+        };
+      }
+      if (u.includes('/api/bulk-import/status')) {
+        return {
+          ok: true,
+          json: async () => ({
+            repo_stats: {
+              total_papers: 115,
+              total_tokens_indexed: 620000,
+              unique_fingerprints: 215000,
+              total_fingerprint_postings: 245000,
+            },
+            storage: { db_size_bytes: 18874368, total_storage_bytes: 33554432, process_rss_kb: 32768 },
+            job: {
+              job_id: 'bulk_test_1',
+              status: 'interrupted',
+              running: false,
+              target_count: 1000,
+              downloaded_count: 105,
+              indexed_count: 100,
+              failed_count: 12,
+              duplicate_count: 4,
+              throughput_papers_per_min: 18.5,
+              eta_seconds: 2918,
+              recent_events: ['[physics/arxiv] Indexed (4520 words): Sample Paper'],
+            },
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(
+      <RepositoryPage
+        stats={{
+          total_papers: 115,
+          total_tokens_indexed: 620000,
+          unique_fingerprints: 215000,
+          default_k: 5,
+          default_w: 4,
+          default_min_passage_length: 8,
+        }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Bulk import' }));
+    expect(screen.getByTestId('bulk-import-section')).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByText(/Checkpoint recovered:/i)).toBeInTheDocument();
+    });
+    expect(screen.getByText('Environmental science')).toBeInTheDocument();
+    expect(screen.getByText('Europe PMC')).toBeInTheDocument();
+    expect(screen.getByText('CORE')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Start bulk import' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Resume' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
+    expect(screen.getByText('18.5 / min')).toBeInTheDocument();
+  });
 });

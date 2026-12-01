@@ -18,13 +18,18 @@ typedef struct {
     char *openalex_id;
     char *arxiv_id;
     char *semantic_scholar_id;
+    char *pmcid;
+    char *core_id;
+    char *subject;
     char *venue;
-    char *provider;       /* "openalex" | "crossref" | "arxiv" | "semantic_scholar" */
+    char *provider;       /* "openalex" | "crossref" | "arxiv" | "core" | "europe_pmc" | "semantic_scholar" */
     bool open_access;
     char *oa_status;      /* "gold" | "green" | "hybrid" | "bronze" | "closed" | "unknown" */
     char *license_info;
     char *landing_url;
     char *pdf_url;
+    char *fulltext_xml_url;
+    char *inline_full_text; /* optional verified fullText returned by CORE v3 */
     bool full_text_available;
     char *indexing_status; /* metadata_only | full_text_available | downloading | extracting_text | indexed | full_text_unavailable | import_failed */
     char *local_paper_id;
@@ -104,6 +109,8 @@ size_t st_deduplicate_candidates(StDiscoveredPaper *papers, size_t count);
 int st_parse_openalex_works_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
 int st_parse_crossref_works_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
 int st_parse_arxiv_atom_xml(const char *xml_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
+int st_parse_core_works_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
+int st_parse_europe_pmc_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
 int st_parse_semantic_scholar_json(const char *json_text, StDiscoveredPaper **out_list, size_t *out_count, size_t *out_total_est);
 int st_parse_unpaywall_json(const char *json_text, char *out_pdf_url, size_t pdf_sz, char *out_license, size_t lic_sz, char *out_oa_status, size_t status_sz);
 
