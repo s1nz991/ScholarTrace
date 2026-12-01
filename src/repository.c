@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_repository.h"
+#include "st_http_client.h"
 #include "st_merge_sort.h"
 #include "st_rolling_hash.h"
 #include "st_winnowing.h"
@@ -14,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -85,6 +87,18 @@ static void paper_record_free(StPaperRecord *rec) {
     free(rec->title);
     free(rec->authors_json);
     free(rec->doi);
+    free(rec->openalex_id);
+    free(rec->arxiv_id);
+    free(rec->semantic_scholar_id);
+    free(rec->provider);
+    free(rec->venue);
+    free(rec->abstract_text);
+    free(rec->oa_url);
+    free(rec->pdf_url);
+    free(rec->indexing_status);
+    free(rec->import_timestamp);
+    free(rec->content_checksum);
+    free(rec->extracted_text_path);
     free(rec->source_url);
     free(rec->license_info);
     free(rec->source_type);
@@ -94,6 +108,43 @@ static void paper_record_free(StPaperRecord *rec) {
     free(rec->created_at);
     st_tokenized_doc_free(&rec->tokenized);
     memset(rec, 0, sizeof(*rec));
+}
+
+void st_normalize_doi(const char *raw, char *out_buf, size_t out_sz) {
+    if (!out_buf || out_sz == 0) return;
+    out_buf[0] = '\0';
+    if (!raw || !*raw) return;
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    const char *p = raw;
+    if (strncasecmp(p, "https://doi.org/", 16) == 0) p += 16;
+    else if (strncasecmp(p, "http://doi.org/", 15) == 0) p += 15;
+    else if (strncasecmp(p, "https://dx.doi.org/", 19) == 0) p += 19;
+    else if (strncasecmp(p, "http://dx.doi.org/", 18) == 0) p += 18;
+    else if (strncasecmp(p, "doi:", 4) == 0) p += 4;
+    while (*p && isspace((unsigned char)*p)) p++;
+
+    size_t w = 0;
+    while (*p && !isspace((unsigned char)*p) && w + 1 < out_sz) {
+        out_buf[w++] = (char)tolower((unsigned char)*p);
+        p++;
+    }
+    while (w > 0 && (out_buf[w - 1] == '.' || out_buf[w - 1] == ',' || out_buf[w - 1] == ';')) {
+        w--;
+    }
+    out_buf[w] = '\0';
+}
+
+static void normalize_title_key(const char *title, char *out_buf, size_t out_sz) {
+    if (!out_buf || out_sz == 0) return;
+    out_buf[0] = '\0';
+    if (!title) return;
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)title; *p && w + 1 < out_sz; p++) {
+        if (isalnum(*p)) {
+            out_buf[w++] = (char)tolower(*p);
+        }
+    }
+    out_buf[w] = '\0';
 }
 
 static char *authors_csv_to_json(const char *authors_csv) {
@@ -173,6 +224,169 @@ static char *serialize_page_spans_json(const StPageSpan *spans, size_t count) {
     return s;
 }
 
+static bool table_has_column(sqlite3 *db, const char *table_name, const char *col_name) {
+    char sql[128];
+    snprintf(sql, sizeof(sql), "PRAGMA table_info(%s);", table_name);
+    sqlite3_stmt *stmt = NULL;
+    bool found = false;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const unsigned char *name = sqlite3_column_text(stmt, 1);
+            if (name && strcmp((const char *)name, col_name) == 0) {
+                found = true;
+                break;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    return found;
+}
+
+static int ensure_column(sqlite3 *db, const char *table_name, const char *col_name, const char *col_def) {
+    if (table_has_column(db, table_name, col_name)) return 0;
+    char sql[256];
+    snprintf(sql, sizeof(sql), "ALTER TABLE %s ADD COLUMN %s %s;", table_name, col_name, col_def);
+    char *sql_err = NULL;
+    if (sqlite3_exec(db, sql, NULL, NULL, &sql_err) != SQLITE_OK) {
+        sqlite3_free(sql_err);
+        return -1;
+    }
+    return 0;
+}
+
+static int run_migrations_v2(sqlite3 *db, char *err_buf, size_t err_sz) {
+    const char *meta_ddl =
+        "CREATE TABLE IF NOT EXISTS schema_migrations ("
+        "  version INTEGER PRIMARY KEY,"
+        "  name TEXT NOT NULL,"
+        "  applied_at TEXT NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS search_cache ("
+        "  cache_key TEXT PRIMARY KEY,"
+        "  provider TEXT NOT NULL,"
+        "  response_json TEXT NOT NULL,"
+        "  created_at INTEGER NOT NULL,"
+        "  expires_at INTEGER NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS idx_search_cache_expires ON search_cache(expires_at);";
+
+    char *sql_err = NULL;
+    if (sqlite3_exec(db, meta_ddl, NULL, NULL, &sql_err) != SQLITE_OK) {
+        set_err(err_buf, err_sz, sql_err ? sql_err : "Failed creating migration metadata tables.");
+        sqlite3_free(sql_err);
+        return -1;
+    }
+
+    /* Idempotent V2 columns on papers */
+    const char *paper_cols[][2] = {
+        { "openalex_id",         "TEXT" },
+        { "arxiv_id",            "TEXT" },
+        { "semantic_scholar_id", "TEXT" },
+        { "provider",            "TEXT NOT NULL DEFAULT 'local'" },
+        { "venue",               "TEXT" },
+        { "abstract",            "TEXT" },
+        { "open_access",         "INTEGER NOT NULL DEFAULT 0" },
+        { "oa_url",              "TEXT" },
+        { "pdf_url",             "TEXT" },
+        { "indexing_status",     "TEXT NOT NULL DEFAULT 'indexed'" },
+        { "import_timestamp",    "TEXT" },
+        { "content_checksum",    "TEXT" },
+        { "extracted_text_path", "TEXT" }
+    };
+    for (size_t i = 0; i < sizeof(paper_cols) / sizeof(paper_cols[0]); i++) {
+        if (ensure_column(db, "papers", paper_cols[i][0], paper_cols[i][1]) != 0) {
+            set_err(err_buf, err_sz, "Failed migrating papers table columns to V2.");
+            return -1;
+        }
+    }
+
+    /* Idempotent V2 columns on reports */
+    ensure_column(db, "reports", "analysis_mode", "TEXT NOT NULL DEFAULT 'local'");
+    ensure_column(db, "reports", "coverage_json", "TEXT");
+
+    const char *idx_ddl =
+        "CREATE INDEX IF NOT EXISTS idx_papers_doi ON papers(doi);"
+        "CREATE INDEX IF NOT EXISTS idx_papers_openalex_id ON papers(openalex_id);"
+        "CREATE INDEX IF NOT EXISTS idx_papers_arxiv_id ON papers(arxiv_id);"
+        "CREATE INDEX IF NOT EXISTS idx_papers_checksum ON papers(content_checksum);";
+    if (sqlite3_exec(db, idx_ddl, NULL, NULL, &sql_err) != SQLITE_OK) {
+        sqlite3_free(sql_err);
+    }
+
+    /* Backfill existing V1 paper rows with provider, arxiv_id, open_access, and SHA-256 content_checksum */
+    sqlite3_stmt *sel = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT id, source_type, source_url, full_text, created_at, arxiv_id, content_checksum, import_timestamp "
+            "FROM papers WHERE content_checksum IS NULL OR import_timestamp IS NULL OR (source_type = 'arxiv_open_access' AND arxiv_id IS NULL);",
+            -1, &sel, NULL) == SQLITE_OK) {
+        sqlite3_stmt *upd = NULL;
+        sqlite3_prepare_v2(
+            db,
+            "UPDATE papers SET provider = ?, arxiv_id = COALESCE(arxiv_id, ?), open_access = MAX(open_access, ?), "
+            "pdf_url = COALESCE(pdf_url, ?), content_checksum = COALESCE(content_checksum, ?), "
+            "import_timestamp = COALESCE(import_timestamp, ?) WHERE id = ?;",
+            -1, &upd, NULL
+        );
+
+        while (sqlite3_step(sel) == SQLITE_ROW) {
+            const char *pid = (const char *)sqlite3_column_text(sel, 0);
+            const char *stype = (const char *)sqlite3_column_text(sel, 1);
+            const char *surl = (const char *)sqlite3_column_text(sel, 2);
+            const char *ft = (const char *)sqlite3_column_text(sel, 3);
+            int ft_len = sqlite3_column_bytes(sel, 3);
+            const char *created = (const char *)sqlite3_column_text(sel, 4);
+
+            char arxiv_id[64] = {0};
+            char pdf_url[160] = {0};
+            const char *provider = "local";
+            int is_oa = 0;
+
+            if (stype && strcmp(stype, "arxiv_open_access") == 0) {
+                provider = "arxiv";
+                is_oa = 1;
+                if (surl && strncmp(surl, "https://arxiv.org/abs/", 22) == 0) {
+                    snprintf(arxiv_id, sizeof(arxiv_id), "%s", surl + 22);
+                    snprintf(pdf_url, sizeof(pdf_url), "https://arxiv.org/pdf/%s.pdf", arxiv_id);
+                }
+            }
+
+            char checksum[65] = {0};
+            if (ft && ft_len > 0) {
+                st_sha256_hex(ft, (size_t)ft_len, checksum);
+            }
+
+            if (upd && pid) {
+                sqlite3_reset(upd);
+                sqlite3_clear_bindings(upd);
+                sqlite3_bind_text(upd, 1, provider, -1, SQLITE_STATIC);
+                if (arxiv_id[0]) sqlite3_bind_text(upd, 2, arxiv_id, -1, SQLITE_STATIC); else sqlite3_bind_null(upd, 2);
+                sqlite3_bind_int(upd, 3, is_oa);
+                if (pdf_url[0]) sqlite3_bind_text(upd, 4, pdf_url, -1, SQLITE_STATIC); else sqlite3_bind_null(upd, 4);
+                if (checksum[0]) sqlite3_bind_text(upd, 5, checksum, -1, SQLITE_STATIC); else sqlite3_bind_null(upd, 5);
+                if (created) sqlite3_bind_text(upd, 6, created, -1, SQLITE_STATIC); else sqlite3_bind_null(upd, 6);
+                sqlite3_bind_text(upd, 7, pid, -1, SQLITE_STATIC);
+                sqlite3_step(upd);
+            }
+        }
+        if (upd) sqlite3_finalize(upd);
+        sqlite3_finalize(sel);
+    }
+
+    char now_iso[40];
+    format_utc_iso8601(now_iso, sizeof(now_iso));
+    sqlite3_stmt *mstmt = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (1, '001_v2_academic_catalog', ?);",
+            -1, &mstmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(mstmt, 1, now_iso, -1, SQLITE_STATIC);
+        sqlite3_step(mstmt);
+        sqlite3_finalize(mstmt);
+    }
+    return 0;
+}
+
 static int init_schema(sqlite3 *db, char *err_buf, size_t err_sz) {
     const char *ddl =
         "PRAGMA foreign_keys = ON;"
@@ -223,7 +437,7 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_sz) {
         sqlite3_free(sql_err);
         return -1;
     }
-    return 0;
+    return run_migrations_v2(db, err_buf, err_sz);
 }
 
 static const char *col_text(sqlite3_stmt *stmt, int col) {
@@ -236,7 +450,10 @@ static int load_all_from_db(StRepository *repo) {
     const char *sql =
         "SELECT id, title, authors_json, year, doi, source_url, license, source_type, "
         "file_format, original_filename, stored_file_path, page_count, token_count, "
-        "fingerprint_count, full_text, page_spans_json, indexed, created_at "
+        "fingerprint_count, full_text, page_spans_json, indexed, created_at, "
+        "openalex_id, arxiv_id, semantic_scholar_id, provider, venue, abstract, "
+        "open_access, oa_url, pdf_url, indexing_status, import_timestamp, "
+        "content_checksum, extracted_text_path "
         "FROM papers ORDER BY created_at DESC;";
 
     if (sqlite3_prepare_v2(repo->db, sql, -1, &stmt, NULL) != SQLITE_OK) {
@@ -279,6 +496,19 @@ static int load_all_from_db(StRepository *repo) {
         const char *spans_json = col_text(stmt, 15);
         rec->indexed = sqlite3_column_int(stmt, 16) != 0;
         rec->created_at = st_strdup(col_text(stmt, 17));
+        rec->openalex_id = st_strdup(col_text(stmt, 18));
+        rec->arxiv_id = st_strdup(col_text(stmt, 19));
+        rec->semantic_scholar_id = st_strdup(col_text(stmt, 20));
+        rec->provider = st_strdup(col_text(stmt, 21) ? col_text(stmt, 21) : "local");
+        rec->venue = st_strdup(col_text(stmt, 22));
+        rec->abstract_text = st_strdup(col_text(stmt, 23));
+        rec->open_access = sqlite3_column_int(stmt, 24) != 0;
+        rec->oa_url = st_strdup(col_text(stmt, 25));
+        rec->pdf_url = st_strdup(col_text(stmt, 26));
+        rec->indexing_status = st_strdup(col_text(stmt, 27) ? col_text(stmt, 27) : (rec->indexed ? "indexed" : "metadata_only"));
+        rec->import_timestamp = st_strdup(col_text(stmt, 28));
+        rec->content_checksum = st_strdup(col_text(stmt, 29));
+        rec->extracted_text_path = st_strdup(col_text(stmt, 30));
 
         if (rec->indexed && full_text) {
             StPageSpan *spans = NULL;
@@ -389,6 +619,7 @@ void st_repo_unlock(StRepository *repo) {
 }
 
 const StInvertedIndex *st_repo_get_index(const StRepository *repo) { return repo ? repo->index : NULL; }
+const char *st_repo_get_papers_dir(const StRepository *repo) { return repo ? repo->papers_dir : "data/papers"; }
 int st_repo_get_k(const StRepository *repo) { return repo ? repo->k : ST_DEFAULT_K; }
 int st_repo_get_w(const StRepository *repo) { return repo ? repo->w : ST_DEFAULT_W; }
 
@@ -408,6 +639,125 @@ const StPaperRecord *st_repo_find_by_source_url(const StRepository *repo, const 
         }
     }
     return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_doi(const StRepository *repo, const char *doi) {
+    if (!repo || !doi || !*doi) return NULL;
+    char norm[256];
+    st_normalize_doi(doi, norm, sizeof(norm));
+    if (!norm[0]) return NULL;
+    char rec_norm[256];
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (!repo->papers[i].doi) continue;
+        st_normalize_doi(repo->papers[i].doi, rec_norm, sizeof(rec_norm));
+        if (rec_norm[0] && strcmp(norm, rec_norm) == 0) {
+            return &repo->papers[i];
+        }
+    }
+    return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_openalex_id(const StRepository *repo, const char *openalex_id) {
+    if (!repo || !openalex_id || !*openalex_id) return NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (repo->papers[i].openalex_id && strcasecmp(repo->papers[i].openalex_id, openalex_id) == 0) {
+            return &repo->papers[i];
+        }
+    }
+    return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_arxiv_id(const StRepository *repo, const char *arxiv_id) {
+    if (!repo || !arxiv_id || !*arxiv_id) return NULL;
+    /* Strip trailing version suffix vN for comparison */
+    char clean_q[64];
+    snprintf(clean_q, sizeof(clean_q), "%s", arxiv_id);
+    char *vpos = strchr(clean_q, 'v');
+    if (vpos && vpos > clean_q && isdigit((unsigned char)vpos[1])) *vpos = '\0';
+
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (!repo->papers[i].arxiv_id) continue;
+        char clean_r[64];
+        snprintf(clean_r, sizeof(clean_r), "%s", repo->papers[i].arxiv_id);
+        char *rv = strchr(clean_r, 'v');
+        if (rv && rv > clean_r && isdigit((unsigned char)rv[1])) *rv = '\0';
+        if (strcasecmp(clean_q, clean_r) == 0) return &repo->papers[i];
+    }
+    return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_checksum(const StRepository *repo, const char *checksum) {
+    if (!repo || !checksum || !*checksum) return NULL;
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (repo->papers[i].content_checksum && strcasecmp(repo->papers[i].content_checksum, checksum) == 0) {
+            return &repo->papers[i];
+        }
+    }
+    return NULL;
+}
+
+const StPaperRecord *st_repo_find_by_title_year(const StRepository *repo, const char *title, int has_year, int year) {
+    if (!repo || !title || !*title) return NULL;
+    char qkey[256];
+    normalize_title_key(title, qkey, sizeof(qkey));
+    if (strlen(qkey) < 10) return NULL;
+
+    char rkey[256];
+    for (size_t i = 0; i < repo->paper_count; i++) {
+        if (!repo->papers[i].title) continue;
+        if (has_year && year > 0 && repo->papers[i].has_year && repo->papers[i].year != year) continue;
+        normalize_title_key(repo->papers[i].title, rkey, sizeof(rkey));
+        if (rkey[0] && strcmp(qkey, rkey) == 0) {
+            return &repo->papers[i];
+        }
+    }
+    return NULL;
+}
+
+char *st_repo_cache_get(StRepository *repo, const char *cache_key) {
+    if (!repo || !cache_key || !*cache_key) return NULL;
+    pthread_mutex_lock(&repo->lock);
+    char *result = NULL;
+    sqlite3_stmt *stmt = NULL;
+    time_t now = time(NULL);
+    if (sqlite3_prepare_v2(
+            repo->db,
+            "SELECT response_json FROM search_cache WHERE cache_key = ? AND expires_at > ?;",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, cache_key, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)now);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *txt = col_text(stmt, 0);
+            if (txt) result = st_strdup(txt);
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return result;
+}
+
+int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *provider, const char *response_json, int ttl_seconds) {
+    if (!repo || !cache_key || !response_json) return -1;
+    pthread_mutex_lock(&repo->lock);
+    time_t now = time(NULL);
+    time_t exp = now + (ttl_seconds > 0 ? ttl_seconds : 1800);
+    sqlite3_stmt *stmt = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(
+            repo->db,
+            "INSERT OR REPLACE INTO search_cache (cache_key, provider, response_json, created_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?);",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, cache_key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, provider ? provider : "unknown", -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 3, response_json, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)now);
+        sqlite3_bind_int64(stmt, 5, (sqlite3_int64)exp);
+        if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return rc;
 }
 
 const StTokenizedDoc *st_repo_doc_lookup_cb(const char *doc_id, void *ctx) {
@@ -483,33 +833,26 @@ static int persist_fingerprints_for_doc(sqlite3 *db, const char *doc_id, const S
     return 0;
 }
 
-int st_repo_add_paper(
+int st_repo_add_paper_v2(
     StRepository *repo,
     const StParsedDoc *parsed,
-    const char *title,
-    const char *authors_csv,
-    int has_year,
-    int year,
-    const char *doi,
-    const char *source_url,
-    const char *license_info,
-    const char *source_type,
-    const char *original_filename,
-    const char *stored_file_path,
-    const char *explicit_id,
+    const StPaperAddParams *params,
+    bool *out_was_duplicate,
     char *out_paper_id,
     size_t out_paper_id_sz,
     char *err_buf,
     size_t err_sz
 ) {
-    if (!repo || !parsed || parsed->page_count == 0) {
+    if (out_was_duplicate) *out_was_duplicate = false;
+    if (!repo || !parsed || parsed->page_count == 0 || !params) {
         set_err(err_buf, err_sz, "Invalid paper payload.");
         return -1;
     }
 
     char doc_id[64];
-    if (explicit_id && *explicit_id) {
-        snprintf(doc_id, sizeof(doc_id), "%s", explicit_id);
+    bool is_explicit = (params->explicit_id && params->explicit_id[0] != '\0');
+    if (is_explicit) {
+        snprintf(doc_id, sizeof(doc_id), "%s", params->explicit_id);
     } else {
         generate_id("paper", doc_id, sizeof(doc_id));
     }
@@ -521,6 +864,39 @@ int st_repo_add_paper(
         return -1;
     }
 
+    /* Compute SHA-256 content checksum of canonical extracted full_text */
+    char checksum[65];
+    st_sha256_hex(tok.full_text, tok.full_text_len, checksum);
+
+    char norm_doi[256] = {0};
+    if (params->doi && params->doi[0]) {
+        st_normalize_doi(params->doi, norm_doi, sizeof(norm_doi));
+    }
+
+    /* Primary deduplication using stable identifiers and content checksum (skip if explicit_id replacement) */
+    if (!is_explicit) {
+        pthread_mutex_lock(&repo->lock);
+        const StPaperRecord *dup = NULL;
+        if (norm_doi[0]) dup = st_repo_find_by_doi(repo, norm_doi);
+        if (!dup && params->openalex_id && params->openalex_id[0]) {
+            dup = st_repo_find_by_openalex_id(repo, params->openalex_id);
+        }
+        if (!dup && params->arxiv_id && params->arxiv_id[0]) {
+            dup = st_repo_find_by_arxiv_id(repo, params->arxiv_id);
+        }
+        if (!dup) {
+            dup = st_repo_find_by_checksum(repo, checksum);
+        }
+        if (dup) {
+            if (out_was_duplicate) *out_was_duplicate = true;
+            if (out_paper_id && out_paper_id_sz > 0) snprintf(out_paper_id, out_paper_id_sz, "%s", dup->id);
+            pthread_mutex_unlock(&repo->lock);
+            st_tokenized_doc_free(&tok);
+            return 0;
+        }
+        pthread_mutex_unlock(&repo->lock);
+    }
+
     StKGramHash *kgrams = NULL;
     size_t kgram_cnt = 0;
     st_compute_rolling_hashes(tok.tokens, tok.token_count, (size_t)repo->k, true, &kgrams, &kgram_cnt);
@@ -530,14 +906,21 @@ int st_repo_add_paper(
     st_winnow(kgrams, kgram_cnt, (size_t)repo->w, &fps, &fp_cnt);
     free(kgrams);
 
-    const char *clean_title = (title && *title) ? title : (original_filename ? original_filename : "Untitled Reference");
+    const char *clean_title = (params->title && *params->title)
+                                  ? params->title
+                                  : (params->original_filename ? params->original_filename : "Untitled Reference");
     const char *clean_source_type = "uploaded_reference";
-    if (source_type && (strcmp(source_type, "arxiv_open_access") == 0 ||
-                        strcmp(source_type, "synthetic_demo") == 0 ||
-                        strcmp(source_type, "uploaded_reference") == 0)) {
-        clean_source_type = source_type;
+    if (params->source_type && (strcmp(params->source_type, "arxiv_open_access") == 0 ||
+                                strcmp(params->source_type, "openalex_open_access") == 0 ||
+                                strcmp(params->source_type, "online_open_access") == 0 ||
+                                strcmp(params->source_type, "synthetic_demo") == 0 ||
+                                strcmp(params->source_type, "uploaded_reference") == 0)) {
+        clean_source_type = params->source_type;
     }
-    char *authors_json = authors_csv_to_json(authors_csv);
+    const char *clean_provider = (params->provider && *params->provider) ? params->provider : "local";
+    const char *clean_status = (params->indexing_status && *params->indexing_status) ? params->indexing_status : "indexed";
+
+    char *authors_json = authors_csv_to_json(params->authors_csv);
     char *spans_json = serialize_page_spans_json(tok.page_spans, tok.page_count);
     char created_at[40];
     format_utc_iso8601(created_at, sizeof(created_at));
@@ -557,8 +940,11 @@ int st_repo_add_paper(
         "INSERT INTO papers ("
         " id, title, authors_json, year, doi, source_url, license, source_type,"
         " file_format, original_filename, stored_file_path, page_count, token_count,"
-        " fingerprint_count, full_text, page_spans_json, indexed, created_at"
-        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?);";
+        " fingerprint_count, full_text, page_spans_json, indexed, created_at,"
+        " openalex_id, arxiv_id, semantic_scholar_id, provider, venue, abstract,"
+        " open_access, oa_url, pdf_url, indexing_status, import_timestamp,"
+        " content_checksum, extracted_text_path"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(repo->db, ins_sql, -1, &stmt, NULL);
@@ -576,20 +962,33 @@ int st_repo_add_paper(
     sqlite3_bind_text(stmt, 1, doc_id, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 2, clean_title, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 3, authors_json, -1, SQLITE_STATIC);
-    if (has_year && year > 0) sqlite3_bind_int(stmt, 4, year); else sqlite3_bind_null(stmt, 4);
-    if (doi && *doi) sqlite3_bind_text(stmt, 5, doi, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 5);
-    if (source_url && *source_url) sqlite3_bind_text(stmt, 6, source_url, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 6);
-    if (license_info && *license_info) sqlite3_bind_text(stmt, 7, license_info, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 7);
+    if (params->has_year && params->year > 0) sqlite3_bind_int(stmt, 4, params->year); else sqlite3_bind_null(stmt, 4);
+    if (norm_doi[0]) sqlite3_bind_text(stmt, 5, norm_doi, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 5);
+    if (params->source_url && *params->source_url) sqlite3_bind_text(stmt, 6, params->source_url, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 6);
+    if (params->license_info && *params->license_info) sqlite3_bind_text(stmt, 7, params->license_info, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 7);
     sqlite3_bind_text(stmt, 8, clean_source_type, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 9, parsed->file_format, -1, SQLITE_STATIC);
-    if (original_filename && *original_filename) sqlite3_bind_text(stmt, 10, original_filename, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 10);
-    if (stored_file_path && *stored_file_path) sqlite3_bind_text(stmt, 11, stored_file_path, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 11);
+    if (params->original_filename && *params->original_filename) sqlite3_bind_text(stmt, 10, params->original_filename, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 10);
+    if (params->stored_file_path && *params->stored_file_path) sqlite3_bind_text(stmt, 11, params->stored_file_path, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 11);
     sqlite3_bind_int(stmt, 12, (int)parsed->page_count);
     sqlite3_bind_int64(stmt, 13, (sqlite3_int64)tok.token_count);
     sqlite3_bind_int64(stmt, 14, (sqlite3_int64)fp_cnt);
     sqlite3_bind_text(stmt, 15, tok.full_text, (int)tok.full_text_len, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 16, spans_json, -1, SQLITE_STATIC);
     sqlite3_bind_text(stmt, 17, created_at, -1, SQLITE_STATIC);
+    if (params->openalex_id && *params->openalex_id) sqlite3_bind_text(stmt, 18, params->openalex_id, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 18);
+    if (params->arxiv_id && *params->arxiv_id) sqlite3_bind_text(stmt, 19, params->arxiv_id, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 19);
+    if (params->semantic_scholar_id && *params->semantic_scholar_id) sqlite3_bind_text(stmt, 20, params->semantic_scholar_id, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 20);
+    sqlite3_bind_text(stmt, 21, clean_provider, -1, SQLITE_STATIC);
+    if (params->venue && *params->venue) sqlite3_bind_text(stmt, 22, params->venue, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 22);
+    if (params->abstract_text && *params->abstract_text) sqlite3_bind_text(stmt, 23, params->abstract_text, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 23);
+    sqlite3_bind_int(stmt, 24, params->open_access ? 1 : 0);
+    if (params->oa_url && *params->oa_url) sqlite3_bind_text(stmt, 25, params->oa_url, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 25);
+    if (params->pdf_url && *params->pdf_url) sqlite3_bind_text(stmt, 26, params->pdf_url, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 26);
+    sqlite3_bind_text(stmt, 27, clean_status, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 28, created_at, -1, SQLITE_STATIC);
+    sqlite3_bind_text(stmt, 29, checksum, -1, SQLITE_STATIC);
+    if (params->extracted_text_path && *params->extracted_text_path) sqlite3_bind_text(stmt, 30, params->extracted_text_path, -1, SQLITE_STATIC); else sqlite3_bind_null(stmt, 30);
 
     int step_rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -615,7 +1014,7 @@ int st_repo_add_paper(
     }
     sqlite3_exec(repo->db, "COMMIT;", NULL, NULL, NULL);
 
-    /* Update in-memory inverted index and cache */
+    /* Incremental update of live in-memory inverted index (NO full index rebuild!) */
     size_t mem_inserted = 0;
     st_index_insert_document(repo->index, doc_id, fps, fp_cnt, &mem_inserted);
     free(fps);
@@ -642,15 +1041,28 @@ int st_repo_add_paper(
     target->id = st_strdup(doc_id);
     target->title = st_strdup(clean_title);
     target->authors_json = authors_json;
-    target->has_year = has_year && year > 0;
-    target->year = year;
-    target->doi = (doi && *doi) ? st_strdup(doi) : NULL;
-    target->source_url = (source_url && *source_url) ? st_strdup(source_url) : NULL;
-    target->license_info = (license_info && *license_info) ? st_strdup(license_info) : NULL;
+    target->has_year = params->has_year && params->year > 0;
+    target->year = params->year;
+    target->doi = norm_doi[0] ? st_strdup(norm_doi) : NULL;
+    target->openalex_id = (params->openalex_id && *params->openalex_id) ? st_strdup(params->openalex_id) : NULL;
+    target->arxiv_id = (params->arxiv_id && *params->arxiv_id) ? st_strdup(params->arxiv_id) : NULL;
+    target->semantic_scholar_id = (params->semantic_scholar_id && *params->semantic_scholar_id) ? st_strdup(params->semantic_scholar_id) : NULL;
+    target->provider = st_strdup(clean_provider);
+    target->venue = (params->venue && *params->venue) ? st_strdup(params->venue) : NULL;
+    target->abstract_text = (params->abstract_text && *params->abstract_text) ? st_strdup(params->abstract_text) : NULL;
+    target->open_access = params->open_access;
+    target->oa_url = (params->oa_url && *params->oa_url) ? st_strdup(params->oa_url) : NULL;
+    target->pdf_url = (params->pdf_url && *params->pdf_url) ? st_strdup(params->pdf_url) : NULL;
+    target->indexing_status = st_strdup(clean_status);
+    target->import_timestamp = st_strdup(created_at);
+    target->content_checksum = st_strdup(checksum);
+    target->extracted_text_path = (params->extracted_text_path && *params->extracted_text_path) ? st_strdup(params->extracted_text_path) : NULL;
+    target->source_url = (params->source_url && *params->source_url) ? st_strdup(params->source_url) : NULL;
+    target->license_info = (params->license_info && *params->license_info) ? st_strdup(params->license_info) : NULL;
     target->source_type = st_strdup(clean_source_type);
     target->file_format = st_strdup(parsed->file_format);
-    target->original_filename = (original_filename && *original_filename) ? st_strdup(original_filename) : NULL;
-    target->stored_file_path = (stored_file_path && *stored_file_path) ? st_strdup(stored_file_path) : NULL;
+    target->original_filename = (params->original_filename && *params->original_filename) ? st_strdup(params->original_filename) : NULL;
+    target->stored_file_path = (params->stored_file_path && *params->stored_file_path) ? st_strdup(params->stored_file_path) : NULL;
     target->page_count = (int)parsed->page_count;
     target->token_count = tok.token_count;
     target->fingerprint_count = mem_inserted;
@@ -665,6 +1077,44 @@ int st_repo_add_paper(
         snprintf(out_paper_id, out_paper_id_sz, "%s", doc_id);
     }
     return 0;
+}
+
+int st_repo_add_paper(
+    StRepository *repo,
+    const StParsedDoc *parsed,
+    const char *title,
+    const char *authors_csv,
+    int has_year,
+    int year,
+    const char *doi,
+    const char *source_url,
+    const char *license_info,
+    const char *source_type,
+    const char *original_filename,
+    const char *stored_file_path,
+    const char *explicit_id,
+    char *out_paper_id,
+    size_t out_paper_id_sz,
+    char *err_buf,
+    size_t err_sz
+) {
+    StPaperAddParams params;
+    memset(&params, 0, sizeof(params));
+    params.title = title;
+    params.authors_csv = authors_csv;
+    params.has_year = has_year;
+    params.year = year;
+    params.doi = doi;
+    params.provider = (source_type && strcmp(source_type, "arxiv_open_access") == 0) ? "arxiv" : "local";
+    params.open_access = (source_type && strcmp(source_type, "arxiv_open_access") == 0);
+    params.indexing_status = "indexed";
+    params.source_url = source_url;
+    params.license_info = license_info;
+    params.source_type = source_type;
+    params.original_filename = original_filename;
+    params.stored_file_path = stored_file_path;
+    params.explicit_id = explicit_id;
+    return st_repo_add_paper_v2(repo, parsed, &params, NULL, out_paper_id, out_paper_id_sz, err_buf, err_sz);
 }
 
 bool st_repo_remove_paper(StRepository *repo, const char *paper_id) {
@@ -1089,19 +1539,30 @@ int st_repo_import_arxiv(
     }
     free(pdf_bytes);
 
-    int rc = st_repo_add_paper(
+    StPaperAddParams params;
+    memset(&params, 0, sizeof(params));
+    params.title = title;
+    params.authors_csv = authors_csv;
+    params.has_year = has_year;
+    params.year = year;
+    params.doi = doi;
+    params.arxiv_id = arxiv_id;
+    params.provider = "arxiv";
+    params.venue = "arXiv";
+    params.open_access = true;
+    params.oa_url = abs_url;
+    params.pdf_url = pdf_url;
+    params.indexing_status = "indexed";
+    params.source_url = abs_url;
+    params.license_info = "arXiv Open Access (see source URL for per-paper license)";
+    params.source_type = "arxiv_open_access";
+    params.original_filename = safe_pdf;
+    params.stored_file_path = stored_path;
+
+    int rc = st_repo_add_paper_v2(
         repo,
         &parsed,
-        title,
-        authors_csv,
-        has_year,
-        year,
-        doi,
-        abs_url,
-        "arXiv Open Access (see source URL for per-paper license)",
-        "arxiv_open_access",
-        safe_pdf,
-        stored_path,
+        &params,
         NULL,
         out_paper_id,
         out_paper_id_sz,
@@ -1126,6 +1587,27 @@ cJSON *st_repo_paper_to_json(const StPaperRecord *rec) {
     else cJSON_AddNullToObject(obj, "year");
     if (rec->doi) cJSON_AddStringToObject(obj, "doi", rec->doi);
     else cJSON_AddNullToObject(obj, "doi");
+    if (rec->openalex_id) cJSON_AddStringToObject(obj, "openalex_id", rec->openalex_id);
+    else cJSON_AddNullToObject(obj, "openalex_id");
+    if (rec->arxiv_id) cJSON_AddStringToObject(obj, "arxiv_id", rec->arxiv_id);
+    else cJSON_AddNullToObject(obj, "arxiv_id");
+    if (rec->semantic_scholar_id) cJSON_AddStringToObject(obj, "semantic_scholar_id", rec->semantic_scholar_id);
+    else cJSON_AddNullToObject(obj, "semantic_scholar_id");
+    cJSON_AddStringToObject(obj, "provider", rec->provider ? rec->provider : "local");
+    if (rec->venue) cJSON_AddStringToObject(obj, "venue", rec->venue);
+    else cJSON_AddNullToObject(obj, "venue");
+    if (rec->abstract_text) cJSON_AddStringToObject(obj, "abstract", rec->abstract_text);
+    else cJSON_AddNullToObject(obj, "abstract");
+    cJSON_AddBoolToObject(obj, "open_access", rec->open_access);
+    if (rec->oa_url) cJSON_AddStringToObject(obj, "oa_url", rec->oa_url);
+    else cJSON_AddNullToObject(obj, "oa_url");
+    if (rec->pdf_url) cJSON_AddStringToObject(obj, "pdf_url", rec->pdf_url);
+    else cJSON_AddNullToObject(obj, "pdf_url");
+    cJSON_AddStringToObject(obj, "indexing_status", rec->indexing_status ? rec->indexing_status : (rec->indexed ? "indexed" : "metadata_only"));
+    if (rec->import_timestamp) cJSON_AddStringToObject(obj, "import_timestamp", rec->import_timestamp);
+    else cJSON_AddNullToObject(obj, "import_timestamp");
+    if (rec->content_checksum) cJSON_AddStringToObject(obj, "content_checksum", rec->content_checksum);
+    else cJSON_AddNullToObject(obj, "content_checksum");
     if (rec->source_url) cJSON_AddStringToObject(obj, "source_url", rec->source_url);
     else cJSON_AddNullToObject(obj, "source_url");
     if (rec->license_info) cJSON_AddStringToObject(obj, "license", rec->license_info);
@@ -1192,7 +1674,9 @@ int st_repo_get_stats(StRepository *repo, StRepoStats *out_stats) {
     for (size_t i = 0; i < repo->paper_count; i++) {
         const StPaperRecord *rec = &repo->papers[i];
         out_stats->total_tokens_indexed += rec->token_count;
-        if (rec->source_type && strcmp(rec->source_type, "arxiv_open_access") == 0) {
+        if (rec->source_type && (strcmp(rec->source_type, "arxiv_open_access") == 0 ||
+                                 strcmp(rec->source_type, "openalex_open_access") == 0 ||
+                                 strcmp(rec->source_type, "online_open_access") == 0)) {
             out_stats->real_academic_papers++;
         } else if (rec->source_type && strcmp(rec->source_type, "synthetic_demo") == 0) {
             out_stats->synthetic_demo_papers++;

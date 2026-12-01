@@ -28,7 +28,10 @@ DSA_SRCS = \
 
 SERVICE_SRCS = \
 	src/doc_parser.c \
+	src/http_client.c \
 	src/repository.c \
+	src/academic_search.c \
+	src/fulltext_retriever.c \
 	src/report.c \
 	src/http_server.c
 

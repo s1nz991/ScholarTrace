@@ -16,6 +16,7 @@ export function getSourceColor(colorIndex = 0) {
 
 export function formatSourceTypeLabel(sourceType) {
   if (sourceType === 'arxiv_open_access') return 'arXiv';
+  if (sourceType === 'openalex_open_access' || sourceType === 'online_open_access') return 'Open Access';
   if (sourceType === 'synthetic_demo') return 'Demo fixture';
   return 'Uploaded';
 }

@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_http_server.h"
+#include "st_academic_search.h"
 #include "st_analytics.h"
 #include "st_doc_parser.h"
+#include "st_fulltext_retriever.h"
 #include "st_report.h"
 #include "st_similarity.h"
 #include "civetweb.h"
@@ -800,6 +802,145 @@ static int handle_trace(struct mg_connection *conn, void *cbdata) {
     return 200;
 }
 
+static int handle_discover_dispatch(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *uri = ri->local_uri;
+
+    if (strcmp(uri, "/api/discover/providers") == 0) {
+        cJSON *o = st_academic_providers_status_json();
+        char *s = cJSON_PrintUnformatted(o);
+        cJSON_Delete(o);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strcmp(uri, "/api/discover/search") == 0) {
+        char q[512] = {0};
+        char field[32] = "all";
+        char provider[32] = "all";
+        char sort[32] = "relevance";
+        char yf[16] = {0};
+        char yt[16] = {0};
+        char oa[16] = {0};
+        char pg[16] = {0};
+        char pp[16] = {0};
+
+        if (ri->query_string) {
+            size_t qslen = strlen(ri->query_string);
+            mg_get_var(ri->query_string, qslen, "q", q, sizeof(q));
+            mg_get_var(ri->query_string, qslen, "field", field, sizeof(field));
+            mg_get_var(ri->query_string, qslen, "provider", provider, sizeof(provider));
+            mg_get_var(ri->query_string, qslen, "sort", sort, sizeof(sort));
+            mg_get_var(ri->query_string, qslen, "year_from", yf, sizeof(yf));
+            mg_get_var(ri->query_string, qslen, "year_to", yt, sizeof(yt));
+            mg_get_var(ri->query_string, qslen, "open_access", oa, sizeof(oa));
+            mg_get_var(ri->query_string, qslen, "page", pg, sizeof(pg));
+            mg_get_var(ri->query_string, qslen, "per_page", pp, sizeof(pp));
+        }
+
+        if (!q[0]) {
+            send_error_json(conn, 400, "Bad Request", "Provide a search query ('q').");
+            return 400;
+        }
+
+        StSearchRequest req;
+        memset(&req, 0, sizeof(req));
+        req.query = q;
+        req.field = field[0] ? field : "all";
+        req.provider = provider[0] ? provider : "all";
+        req.sort = sort[0] ? sort : "relevance";
+        req.year_from = yf[0] ? atoi(yf) : 0;
+        req.year_to = yt[0] ? atoi(yt) : 0;
+        req.open_access_only = (strcasecmp(oa, "true") == 0 || strcmp(oa, "1") == 0);
+        req.page = pg[0] ? atoi(pg) : 1;
+        req.per_page = pp[0] ? atoi(pp) : 10;
+        if (req.page < 1) req.page = 1;
+        if (req.page > 50) req.page = 50;
+        if (req.per_page < 1) req.per_page = 1;
+        if (req.per_page > 20) req.per_page = 20;
+
+        StSearchResponse sr;
+        if (st_academic_search(ctx->repo, &req, NULL, &sr) != 0) {
+            send_error_json(conn, 502, "Bad Gateway", "Academic search failed across external providers.");
+            return 502;
+        }
+
+        cJSON *resp = st_search_response_to_json(&sr);
+        st_search_response_free(&sr);
+        char *s = cJSON_PrintUnformatted(resp);
+        cJSON_Delete(resp);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    if (strcmp(uri, "/api/discover/import") == 0) {
+        if (strcmp(ri->request_method, "POST") != 0) {
+            send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/discover/import");
+            return 405;
+        }
+        size_t body_len = 0;
+        unsigned char *body = read_request_body(conn, 262144, &body_len);
+        if (!body) {
+            send_error_json(conn, 400, "Bad Request", "Empty import request body.");
+            return 400;
+        }
+        cJSON *req_json = cJSON_Parse((const char *)body);
+        free(body);
+        if (!req_json || !cJSON_IsObject(req_json)) {
+            cJSON_Delete(req_json);
+            send_error_json(conn, 400, "Bad Request", "Malformed JSON body.");
+            return 400;
+        }
+
+        StDiscoveredPaper cand;
+        if (st_discovered_paper_from_json(req_json, &cand) != 0) {
+            cJSON_Delete(req_json);
+            send_error_json(conn, 400, "Bad Request", "Invalid paper metadata payload.");
+            return 400;
+        }
+        cJSON_Delete(req_json);
+
+        StRetrieveOutcome outcome;
+        int rc = st_retrieve_and_index_paper(ctx->repo, &cand, 25, NULL, &outcome);
+        st_discovered_paper_free(&cand);
+
+        cJSON *resp = cJSON_CreateObject();
+        cJSON_AddBoolToObject(resp, "success", outcome.success);
+        cJSON_AddBoolToObject(resp, "was_already_indexed", outcome.was_already_indexed);
+        cJSON_AddStringToObject(resp, "indexing_status", outcome.indexing_status);
+        cJSON_AddStringToObject(resp, "message", outcome.message);
+        if (outcome.resolved_pdf_url[0]) cJSON_AddStringToObject(resp, "resolved_pdf_url", outcome.resolved_pdf_url);
+        else cJSON_AddNullToObject(resp, "resolved_pdf_url");
+
+        if (rc == 0 && outcome.paper_id[0]) {
+            st_repo_lock(ctx->repo);
+            const StPaperRecord *rec = st_repo_find_paper(ctx->repo, outcome.paper_id);
+            if (rec) cJSON_AddItemToObject(resp, "paper", st_repo_paper_to_json(rec));
+            st_repo_unlock(ctx->repo);
+            char *s = cJSON_PrintUnformatted(resp);
+            cJSON_Delete(resp);
+            send_json_response(conn, outcome.was_already_indexed ? 200 : 201,
+                               outcome.was_already_indexed ? "OK" : "Created", s);
+            free(s);
+            return outcome.was_already_indexed ? 200 : 201;
+        }
+
+        cJSON_AddStringToObject(resp, "detail", outcome.message);
+        char *s = cJSON_PrintUnformatted(resp);
+        cJSON_Delete(resp);
+        int status = outcome.full_text_unavailable ? 422 : 400;
+        send_json_response(conn, status, outcome.full_text_unavailable ? "Unprocessable Entity" : "Bad Request", s);
+        free(s);
+        return status;
+    }
+
+    send_error_json(conn, 404, "Not Found", "Discovery endpoint not found.");
+    return 404;
+}
+
 int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     if (!repo) return 1;
 
@@ -814,7 +955,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     const char *options[] = {
         "document_root", ctx.web_dir,
         "listening_ports", port_str,
-        "num_threads", "4",
+        "num_threads", "8",
         "enable_directory_listing", "no",
         "index_files", "index.html",
         NULL
@@ -834,6 +975,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     mg_set_request_handler(mg, "/api/health", handle_health, &ctx);
     mg_set_request_handler(mg, "/api/stats", handle_stats, &ctx);
     mg_set_request_handler(mg, "/api/references", handle_references_dispatch, &ctx);
+    mg_set_request_handler(mg, "/api/discover", handle_discover_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/analyze", handle_analyze, &ctx);
     mg_set_request_handler(mg, "/api/reports", handle_reports_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/algorithms/trace", handle_trace, &ctx);

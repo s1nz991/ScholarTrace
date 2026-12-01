@@ -56,6 +56,41 @@ export async function deleteReference(paperId) {
   return handleResponse(resp);
 }
 
+export async function discoverPapers(params = {}) {
+  const qs = new URLSearchParams();
+  if (params.q) qs.set('q', params.q);
+  if (params.field) qs.set('field', params.field);
+  if (params.provider) qs.set('provider', params.provider);
+  if (params.sort) qs.set('sort', params.sort);
+  if (params.year_from) qs.set('year_from', String(params.year_from));
+  if (params.year_to) qs.set('year_to', String(params.year_to));
+  if (params.open_access) qs.set('open_access', 'true');
+  if (params.page) qs.set('page', String(params.page));
+  if (params.per_page) qs.set('per_page', String(params.per_page));
+  const resp = await fetch(`${API_BASE}/discover/search?${qs.toString()}`);
+  return handleResponse(resp);
+}
+
+export async function fetchDiscoverProviders() {
+  const resp = await fetch(`${API_BASE}/discover/providers`);
+  return handleResponse(resp);
+}
+
+export async function importDiscoveredPaper(paperPayload) {
+  const resp = await fetch(`${API_BASE}/discover/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(paperPayload),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data.detail || data.message || `Import failed (${resp.status})`);
+    err.indexing_status = data.indexing_status || 'import_failed';
+    throw err;
+  }
+  return data;
+}
+
 export async function analyzeSubmission(formData) {
   const resp = await fetch(`${API_BASE}/analyze`, {
     method: 'POST',
