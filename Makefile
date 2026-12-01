@@ -32,6 +32,7 @@ SERVICE_SRCS = \
 	src/repository.c \
 	src/academic_search.c \
 	src/fulltext_retriever.c \
+	src/online_analysis.c \
 	src/report.c \
 	src/http_server.c
 

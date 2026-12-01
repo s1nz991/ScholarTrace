@@ -99,6 +99,26 @@ export async function analyzeSubmission(formData) {
   return handleResponse(resp);
 }
 
+export async function startOnlineAnalysis(formData) {
+  const resp = await fetch(`${API_BASE}/analyze/online`, {
+    method: 'POST',
+    body: formData,
+  });
+  return handleResponse(resp);
+}
+
+export async function fetchOnlineAnalysisJob(jobId) {
+  const resp = await fetch(`${API_BASE}/analyze/jobs/${encodeURIComponent(jobId)}`);
+  return handleResponse(resp);
+}
+
+export async function cancelOnlineAnalysisJob(jobId) {
+  const resp = await fetch(`${API_BASE}/analyze/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+  return handleResponse(resp);
+}
+
 export async function fetchRecentReports(limit = 15) {
   const resp = await fetch(`${API_BASE}/reports?limit=${limit}`);
   return handleResponse(resp);

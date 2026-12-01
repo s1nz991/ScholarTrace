@@ -5,6 +5,7 @@
 #include "st_analytics.h"
 #include "st_doc_parser.h"
 #include "st_fulltext_retriever.h"
+#include "st_online_analysis.h"
 #include "st_report.h"
 #include "st_similarity.h"
 #include "civetweb.h"
@@ -611,6 +612,184 @@ static int handle_analyze(struct mg_connection *conn, void *cbdata) {
     return 200;
 }
 
+static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/analyze/online");
+        return 405;
+    }
+
+    const char *ct = mg_get_header(conn, "Content-Type");
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, ST_MAX_FILE_SIZE_BYTES + 262144, &body_len);
+    if (!body) {
+        send_error_json(conn, 413, "Payload Too Large", "Submission exceeded maximum size limit (25 MB).");
+        return 413;
+    }
+
+    MultipartForm form;
+    if (parse_multipart(ct, body, body_len, &form) != 0) {
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Expected multipart/form-data submission.");
+        return 400;
+    }
+
+    bool consent = mp_field_bool(&form, "consent_external_search", false);
+    if (!consent) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request",
+                        "Explicit user consent (consent_external_search=true) is required before sending "
+                        "extracted document keywords or phrases to external academic search providers.");
+        return 400;
+    }
+
+    StAnalysisConfig cfg = st_default_config();
+    cfg.k = mp_field_int(&form, "k", ST_DEFAULT_K);
+    cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
+    cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
+    cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
+    cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
+
+    if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
+        cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Invalid DSA parameters (k: 2..12, w: 1..12, min_passage_length: 3..100).");
+        return 400;
+    }
+
+    StOnlineAnalysisOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.consent_external_search = true;
+    opts.max_queries = mp_field_int(&form, "max_queries", 0);
+    opts.max_candidates_per_query = mp_field_int(&form, "max_candidates_per_query", 0);
+    opts.max_downloads = mp_field_int(&form, "max_downloads", 0);
+    opts.timeout_sec = mp_field_int(&form, "timeout_sec", 0);
+    char *prov = mp_field_strdup(&form, "provider");
+    opts.provider_filter = prov;
+
+    const MultipartPart *file_part = mp_find(&form, "file");
+    const MultipartPart *text_part = mp_find(&form, "text");
+    char *title = mp_field_strdup(&form, "title");
+
+    char err[512] = {0};
+    StParsedDoc parsed;
+    char resolved_title[256];
+    int prc = -1;
+
+    if (file_part && file_part->filename[0]) {
+        prc = st_parse_uploaded_bytes(file_part->filename, file_part->data, file_part->data_len, &parsed, err, sizeof(err));
+        if (title && *title) {
+            snprintf(resolved_title, sizeof(resolved_title), "%s", title);
+        } else {
+            st_sanitize_filename(file_part->filename, resolved_title, sizeof(resolved_title));
+            char *dot = strrchr(resolved_title, '.');
+            if (dot) *dot = '\0';
+        }
+    } else if (text_part && text_part->data_len > 0) {
+        prc = st_parse_plain_text((const char *)text_part->data, text_part->data_len, &parsed, err, sizeof(err));
+        snprintf(resolved_title, sizeof(resolved_title), "%s", (title && *title) ? title : "Pasted Academic Submission");
+    } else {
+        snprintf(err, sizeof(err), "Provide either an uploaded file (PDF, DOCX, TXT) or pasted academic text.");
+    }
+
+    free(title);
+    mp_free(&form);
+    free(body);
+
+    if (prc != 0) {
+        free(prov);
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    char job_id[64] = {0};
+    int jrc = st_online_job_start(ctx->repo, &parsed, resolved_title, &cfg, &opts, job_id, sizeof(job_id), err, sizeof(err));
+    free(prov);
+    if (jrc != 0) {
+        st_parsed_doc_free(&parsed);
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    cJSON *status = st_online_job_status_json(job_id);
+    char *s = status ? cJSON_PrintUnformatted(status) : NULL;
+    cJSON_Delete(status);
+    send_json_response(conn, 202, "Accepted", s ? s : "{}");
+    free(s);
+    return 202;
+}
+
+static int handle_analyze_dispatch(struct mg_connection *conn, void *cbdata) {
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    const char *uri = ri->local_uri;
+
+    if (strcmp(uri, "/api/analyze") == 0 || strcmp(uri, "/api/analyze/") == 0) {
+        return handle_analyze(conn, cbdata);
+    }
+    if (strcmp(uri, "/api/analyze/online") == 0 || strcmp(uri, "/api/analyze/online/") == 0) {
+        return handle_analyze_online_start(conn, cbdata);
+    }
+    if (strncmp(uri, "/api/analyze/jobs/", 18) == 0) {
+        const char *rest = uri + 18;
+        char job_id[64];
+        bool is_cancel = false;
+        const char *slash = strchr(rest, '/');
+        if (slash) {
+            if (strcmp(slash, "/cancel") != 0) {
+                send_error_json(conn, 404, "Not Found", "Unknown job sub-route.");
+                return 404;
+            }
+            size_t ilen = (size_t)(slash - rest);
+            if (ilen == 0 || ilen >= sizeof(job_id)) {
+                send_error_json(conn, 400, "Bad Request", "Invalid job ID.");
+                return 400;
+            }
+            memcpy(job_id, rest, ilen);
+            job_id[ilen] = '\0';
+            is_cancel = true;
+        } else {
+            snprintf(job_id, sizeof(job_id), "%s", rest);
+        }
+
+        if (is_cancel) {
+            if (strcmp(ri->request_method, "POST") != 0) {
+                send_error_json(conn, 405, "Method Not Allowed", "Use POST to cancel a job.");
+                return 405;
+            }
+            if (!st_online_job_cancel(job_id)) {
+                send_error_json(conn, 404, "Not Found", "Analysis job not found.");
+                return 404;
+            }
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddStringToObject(o, "job_id", job_id);
+            cJSON_AddBoolToObject(o, "cancellation_requested", true);
+            char *s = cJSON_PrintUnformatted(o);
+            cJSON_Delete(o);
+            send_json_response(conn, 200, "OK", s);
+            free(s);
+            return 200;
+        }
+
+        cJSON *st = st_online_job_status_json(job_id);
+        if (!st) {
+            send_error_json(conn, 404, "Not Found", "Analysis job not found.");
+            return 404;
+        }
+        char *s = cJSON_PrintUnformatted(st);
+        cJSON_Delete(st);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
+    send_error_json(conn, 404, "Not Found", "Analysis endpoint not found.");
+    return 404;
+}
+
 static int handle_reports_dispatch(struct mg_connection *conn, void *cbdata) {
     ServerCtx *ctx = (ServerCtx *)cbdata;
     const struct mg_request_info *ri = mg_get_request_info(conn);
@@ -976,7 +1155,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     mg_set_request_handler(mg, "/api/stats", handle_stats, &ctx);
     mg_set_request_handler(mg, "/api/references", handle_references_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/discover", handle_discover_dispatch, &ctx);
-    mg_set_request_handler(mg, "/api/analyze", handle_analyze, &ctx);
+    mg_set_request_handler(mg, "/api/analyze", handle_analyze_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/reports", handle_reports_dispatch, &ctx);
     mg_set_request_handler(mg, "/api/algorithms/trace", handle_trace, &ctx);
 
@@ -1000,6 +1179,7 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     }
 
     printf("\nShutting down ScholarTrace C17 server...\n");
+    st_online_jobs_shutdown();
     mg_stop(mg);
     mg_exit_library();
     return 0;

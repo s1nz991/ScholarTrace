@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "st_academic_search.h"
 #include "st_doc_parser.h"
 #include "st_http_server.h"
+#include "st_online_analysis.h"
 #include "st_report.h"
 #include "st_repository.h"
 #include "st_similarity.h"
@@ -16,7 +18,11 @@ static void print_usage(const char *prog) {
             "Usage:\n"
             "  %s serve [--port 8080] [--db data/scholartrace.db] [--web web]\n"
             "  %s analyze <file|text> [--text] [--title T] [--db DB] [--k 5] [--w 4] [--min-len 8]\n"
-            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes] [--json out.json]\n"
+            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes]\n"
+            "                          [--online --consent [--max-queries 4] [--max-downloads 5] [--timeout 60]]\n"
+            "                          [--json out.json]\n"
+            "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref]\n"
+            "                         [--open-access] [--per-page 10] [--db DB]\n"
             "  %s add <file> [--title T] [--authors A] [--year Y] [--doi D] [--url U] [--license L]\n"
             "                 [--source-type uploaded_reference|synthetic_demo] [--db DB]\n"
             "  %s import <arxiv_id_or_url> [--db DB]\n"
@@ -25,7 +31,7 @@ static void print_usage(const char *prog) {
             "  %s rebuild-index [--db DB]\n"
             "  %s trace \"<short academic text>\" [--k 5] [--w 4] [--min-len 8] [--db DB]\n"
             "  %s stats [--db DB]\n",
-            prog, prog, prog, prog, prog, prog, prog, prog, prog);
+            prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 static const char *find_opt(int argc, char **argv, const char *flag, const char *def_val) {
@@ -183,6 +189,8 @@ int main(int argc, char **argv) {
             cfg.exclude_quotes = has_flag(argc, argv, "--exclude-quotes");
             const char *sub_title = find_opt(argc, argv, "--title", is_text ? "CLI Text Submission" : input);
             const char *json_out = find_opt(argc, argv, "--json", NULL);
+            bool online_mode = has_flag(argc, argv, "--online");
+            bool online_consent = has_flag(argc, argv, "--consent");
 
             StParsedDoc parsed;
             int prc = is_text
@@ -191,6 +199,34 @@ int main(int argc, char **argv) {
             if (prc != 0) {
                 fprintf(stderr, "Submission parse error: %s\n", err);
                 exit_code = 1;
+            } else if (online_mode) {
+                StOnlineAnalysisOptions opts;
+                memset(&opts, 0, sizeof(opts));
+                opts.consent_external_search = online_consent;
+                opts.max_queries = atoi(find_opt(argc, argv, "--max-queries", "0"));
+                opts.max_downloads = atoi(find_opt(argc, argv, "--max-downloads", "0"));
+                opts.timeout_sec = atoi(find_opt(argc, argv, "--timeout", "0"));
+                opts.provider_filter = find_opt(argc, argv, "--provider", "all");
+
+                cJSON *report = st_run_online_analysis_sync(repo, &parsed, sub_title, &cfg, &opts, NULL, err, sizeof(err));
+                if (!report) {
+                    fprintf(stderr, "Online-assisted analysis error: %s\n", err);
+                    exit_code = 1;
+                } else {
+                    st_print_terminal_report(stdout, report);
+                    if (json_out) {
+                        char *pretty = cJSON_Print(report);
+                        FILE *jf = fopen(json_out, "wb");
+                        if (jf && pretty) {
+                            fputs(pretty, jf);
+                            fclose(jf);
+                            printf("Saved JSON report to %s\n", json_out);
+                        }
+                        free(pretty);
+                    }
+                    cJSON_Delete(report);
+                }
+                st_parsed_doc_free(&parsed);
             } else {
                 StTokenizedDoc qdoc;
                 if (st_tokenize_parsed_doc(&parsed, "submission", cfg.exclude_bibliography, cfg.exclude_quotes, &qdoc) != 0 ||
@@ -229,6 +265,39 @@ int main(int argc, char **argv) {
                     st_tokenized_doc_free(&qdoc);
                 }
                 st_parsed_doc_free(&parsed);
+            }
+        }
+    } else if (strcmp(cmd, "discover") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "Usage: %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref]\n", argv[0]);
+            exit_code = 1;
+        } else {
+            StSearchRequest sreq;
+            memset(&sreq, 0, sizeof(sreq));
+            sreq.query = argv[2];
+            sreq.field = find_opt(argc, argv, "--field", "all");
+            sreq.provider = find_opt(argc, argv, "--provider", "all");
+            sreq.sort = find_opt(argc, argv, "--sort", "relevance");
+            sreq.open_access_only = has_flag(argc, argv, "--open-access");
+            sreq.page = atoi(find_opt(argc, argv, "--page", "1"));
+            sreq.per_page = atoi(find_opt(argc, argv, "--per-page", "10"));
+            StSearchResponse sr;
+            if (st_academic_search(repo, &sreq, NULL, &sr) != 0) {
+                fprintf(stderr, "Discovery search failed.\n");
+                exit_code = 1;
+            } else {
+                printf("Discovered %zu unique papers (%zu raw candidates):\n", sr.count, sr.total_raw_candidates);
+                for (size_t i = 0; i < sr.count; i++) {
+                    const StDiscoveredPaper *p = &sr.papers[i];
+                    printf("  %2zu. [%s | %d | %s] %s\n",
+                           i + 1, p->provider ? p->provider : "-",
+                           p->has_year ? p->year : 0,
+                           p->indexing_status ? p->indexing_status : "metadata_only",
+                           p->title ? p->title : "-");
+                    if (p->doi) printf("      DOI: %s\n", p->doi);
+                    if (p->landing_url) printf("      URL: %s\n", p->landing_url);
+                }
+                st_search_response_free(&sr);
             }
         }
     } else if (strcmp(cmd, "trace") == 0) {

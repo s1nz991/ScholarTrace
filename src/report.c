@@ -496,6 +496,16 @@ void st_print_terminal_report(FILE *out, const cJSON *report) {
     fprintf(out, "Execution Time           : %.3f ms (k=%.0f, w=%.0f, min_len=%.0f)\n",
             jnum(met, "execution_time_ms"),
             jnum(met, "k"), jnum(met, "w"), jnum(met, "min_passage_length"));
+    const cJSON *cov = cJSON_GetObjectItemCaseSensitive(report, "coverage");
+    if (cov && strcmp(jstr(report, "analysis_mode", "local"), "online_assisted") == 0) {
+        fprintf(out, "Analysis Mode            : Online-assisted (candidates: %.0f raw / %.0f unique, retrieved: %.0f, newly indexed: %.0f, compared: %.0f, unavailable/failed: %.0f)\n",
+                jnum(cov, "candidates_discovered"),
+                jnum(cov, "unique_candidates"),
+                jnum(cov, "papers_retrieved"),
+                jnum(cov, "papers_newly_indexed"),
+                jnum(cov, "papers_compared"),
+                jnum(cov, "papers_inaccessible_or_failed"));
+    }
     fprintf(out, "------------------------------------------------------------------------\n");
     fprintf(out, "NOTICE: %s\n", jstr(report, "disclaimer", ""));
     fprintf(out, "------------------------------------------------------------------------\n");
