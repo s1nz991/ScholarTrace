@@ -540,14 +540,13 @@ static void *bulk_coordinator_thread(void *arg) {
             break;
         }
 
-        /* Find next non-exhausted (subject, provider) slot in balanced round-robin order */
+        /* Find next non-exhausted (subject, provider) slot rotating across BOTH providers and all 10 disciplines */
         bool found_slot = false;
         size_t s_idx = 0, p_idx = 0;
         for (size_t step = 0; step < total_slots; step++) {
             size_t slot = (round_cursor + step) % total_slots;
-            /* Outer cycle across providers, inner across subjects for maximum diversity */
-            size_t s = slot % n_subj;
-            size_t p = (slot / n_subj) % n_prov;
+            size_t p = slot % n_prov;
+            size_t s = (slot / n_prov + p) % n_subj;
             if (!g_bulk.prov_disabled[p] && !g_bulk.cursors[s][p].exhausted) {
                 s_idx = s;
                 p_idx = p;
@@ -598,8 +597,8 @@ static void *bulk_coordinator_thread(void *arg) {
         sreq.sort = "relevance";
         sreq.open_access_only = true;
         sreq.page = cur.page;
-        sreq.per_page = (strcmp(prov_id, "arxiv") == 0) ? 20 : 25;
-        sreq.timeout_sec = (strcmp(prov_id, "europe_pmc") == 0) ? 8 : 15;
+        sreq.per_page = (strcmp(prov_id, "arxiv") == 0) ? 15 : 20;
+        sreq.timeout_sec = (strcmp(prov_id, "europe_pmc") == 0) ? 6 : 15;
 
         /* Shared stop flag reflecting pause or cancel */
         local_stop = (g_bulk.pause_flag || g_bulk.cancel_flag) ? 1 : 0;

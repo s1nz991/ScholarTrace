@@ -345,7 +345,7 @@ int main(int argc, char **argv) {
                 opts.max_queries = atoi(find_opt(argc, argv, "--max-queries", "0"));
                 opts.max_downloads = atoi(find_opt(argc, argv, "--max-downloads", "0"));
                 opts.timeout_sec = atoi(find_opt(argc, argv, "--timeout", "0"));
-                opts.provider_filter = find_opt(argc, argv, "--provider", "all");
+                opts.provider_filter = find_opt(argc, argv, "--provider", "openalex");
 
                 cJSON *report = st_run_online_analysis_sync(repo, &parsed, sub_title, &cfg, &opts, NULL, err, sizeof(err));
                 if (!report) {

@@ -147,12 +147,20 @@ int st_generate_search_queries(
                 bool is_sw = st_is_stop_word(w);
                 if (!is_sw && wl >= 4) {
                     info_words++;
-                    /* Longer domain terms carry higher search specificity */
-                    score += (wl >= 8) ? 3.0 : (wl >= 6 ? 2.0 : 1.2);
+                    /* Favor longer domain-specific terms (higher IDF); mild boost for repeated topic terms */
+                    double term_w = (wl >= 9) ? 4.0 : (wl >= 7 ? 2.6 : (wl >= 5 ? 1.4 : 0.6));
+                    for (size_t k = 0; k < kw_cnt; k++) {
+                        if (strcmp(kws[k].word, w) == 0) {
+                            /* Moderate frequency (2..4) signals core technical term without rewarding generic filler */
+                            if (kws[k].count >= 2 && kws[k].count <= 4) term_w += 1.2;
+                            break;
+                        }
+                    }
+                    score += term_w;
                 }
-                /* Include content words (and short connectors only if keeping phrase readable) */
+                /* Keep distinctive phrase concise (up to 5 content words) for OpenAlex fulltext.search recall */
                 if (!is_sw && wl >= 3) {
-                    if (strlen(phrase) + wl + 2 < sizeof(phrase) - 1 && total_words < 8) {
+                    if (strlen(phrase) + wl + 2 < sizeof(phrase) - 1 && total_words < 5) {
                         if (total_words > 0) strcat(phrase, " ");
                         strcat(phrase, w);
                         total_words++;
@@ -483,21 +491,31 @@ static cJSON *execute_online_pipeline(
             break;
         }
 
+        const char *target_provider = (online_opts->provider_filter && online_opts->provider_filter[0])
+                                          ? online_opts->provider_filter
+                                          : "openalex";
+        bool use_oa_fulltext = (strcmp(target_provider, "openalex") == 0 && q > 0);
+
         StSearchRequest sreq;
         memset(&sreq, 0, sizeof(sreq));
         sreq.query = queries[q];
-        sreq.field = "all";
-        sreq.provider = (online_opts->provider_filter && online_opts->provider_filter[0])
-                            ? online_opts->provider_filter
-                            : "all";
+        sreq.field = use_oa_fulltext ? "fulltext" : "all";
+        sreq.provider = target_provider;
         sreq.sort = "relevance";
-        sreq.open_access_only = false; /* Keep metadata visible for transparency; filter legal OA during retrieval */
+        sreq.open_access_only = (strcmp(target_provider, "openalex") == 0);
         sreq.page = 1;
         sreq.per_page = max_cand_per_q;
         sreq.timeout_sec = (int)(rem_sec < env_cfg.per_request_timeout_sec ? rem_sec : env_cfg.per_request_timeout_sec);
 
         StSearchResponse sr;
-        if (st_academic_search(repo, &sreq, cancel_flag, &sr) == 0) {
+        int search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+        /* Fallback to OpenAlex general search if remote fulltext.search returns 0 hits for a phrase */
+        if (search_rc == 0 && sr.count == 0 && use_oa_fulltext && !(cancel_flag && *cancel_flag)) {
+            st_search_response_free(&sr);
+            sreq.field = "all";
+            search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+        }
+        if (search_rc == 0) {
             for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(&cov, sr.providers_searched[p]);
             for (size_t w = 0; w < sr.warnings_count; w++) cov_add_warning(&cov, sr.warnings[w]);
             if (sr.incomplete) cov.provider_incomplete = true;
@@ -564,7 +582,9 @@ static cJSON *execute_online_pipeline(
     }
 
     int downloads_attempted = 0;
-    for (size_t i = 0; i < all_cnt && downloads_attempted < max_downloads; i++) {
+    int downloads_succeeded = 0;
+    int max_attempts = max_downloads * 2;
+    for (size_t i = 0; i < all_cnt && downloads_succeeded < max_downloads && downloads_attempted < max_attempts; i++) {
         if (cancel_flag && *cancel_flag) {
             for (size_t j = 0; j < all_cnt; j++) st_discovered_paper_free(&all_cands[j]);
             free(all_cands);
@@ -617,6 +637,7 @@ static cJSON *execute_online_pipeline(
         }
 
         if (rc == 0 && ro.success) {
+            downloads_succeeded++;
             cov.papers_retrieved++;
             if (ro.was_already_indexed) {
                 cov.papers_already_indexed++;

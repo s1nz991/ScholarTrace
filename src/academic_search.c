@@ -1496,6 +1496,8 @@ static int query_openalex(
             snprintf(filter_buf, sizeof(filter_buf), "title.search:%s", enc_q ? enc_q : "");
         } else if (req->field && strcmp(req->field, "author") == 0) {
             snprintf(filter_buf, sizeof(filter_buf), "raw_author_name.search:%s", enc_q ? enc_q : "");
+        } else if (req->field && strcmp(req->field, "fulltext") == 0) {
+            snprintf(filter_buf, sizeof(filter_buf), "fulltext.search:%s", enc_q ? enc_q : "");
         }
         if (req->year_from > 0 && req->year_to > 0) {
             if (filter_buf[0]) strncat(filter_buf, ",", sizeof(filter_buf) - strlen(filter_buf) - 1);
