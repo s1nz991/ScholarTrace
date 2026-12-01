@@ -1,19 +1,22 @@
-import React, { useState } from 'react';
-import {
-  AlertCircle,
-  BookOpen,
-  Clock,
-  FileText,
-  FileUp,
-  Play,
-  Sliders,
-  Sparkles,
-} from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
 import { analyzeSubmission } from '../services/api';
+
+function formatShortDate(isoString) {
+  if (!isoString) return '—';
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return isoString;
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 export default function DashboardPage({
   stats,
-  recentReports,
+  recentReports = [],
   onReportReady,
   onOpenReport,
   onNavigate,
@@ -22,7 +25,9 @@ export default function DashboardPage({
   const [title, setTitle] = useState('');
   const [pastedText, setPastedText] = useState('');
   const [selectedFile, setSelectedFile] = useState(null);
+  const fileInputRef = useRef(null);
 
+  const [showSettings, setShowSettings] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [k, setK] = useState(5);
   const [w, setW] = useState(4);
@@ -34,6 +39,22 @@ export default function DashboardPage({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
+  const wordCount = useMemo(() => {
+    const trimmed = pastedText.trim();
+    if (!trimmed) return 0;
+    return trimmed.split(/\s+/).length;
+  }, [pastedText]);
+
+  const fiveRecentReports = useMemo(() => recentReports.slice(0, 5), [recentReports]);
+
+  function handleRemoveFile() {
+    setSelectedFile(null);
+    setError('');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }
+
   async function handleAnalyze(e) {
     e.preventDefault();
     setError('');
@@ -41,19 +62,22 @@ export default function DashboardPage({
     const formData = new FormData();
     if (mode === 'upload') {
       if (!selectedFile) {
-        setError('Please choose a PDF, DOCX, or TXT file to analyze.');
+        setError('Please select a PDF, DOCX, or TXT document to check.');
         return;
       }
       formData.append('file', selectedFile);
+      if (title.trim()) {
+        formData.append('title', title.trim());
+      }
     } else {
       if (!pastedText.trim()) {
-        setError('Please paste academic text to analyze.');
+        setError('Please paste document text to check.');
         return;
       }
       formData.append('text', pastedText);
+      formData.append('title', title.trim() || 'Untitled document');
     }
 
-    if (title.trim()) formData.append('title', title.trim());
     formData.append('k', String(k));
     formData.append('w', String(w));
     formData.append('min_passage_length', String(minPassageLength));
@@ -66,398 +90,332 @@ export default function DashboardPage({
       const report = await analyzeSubmission(formData);
       onReportReady(report);
     } catch (err) {
-      setError(err.message || 'Analysis failed.');
+      setError(err.message || 'Similarity check failed.');
     } finally {
       setLoading(false);
     }
   }
 
   return (
-    <div>
+    <div className="page-narrow">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Academic Similarity Detection Dashboard</h1>
+          <h1 className="page-title">Check a document</h1>
           <p className="page-subtitle">
-            Submit a research paper (PDF, DOCX, TXT) or paste academic prose to detect exact and
-            lightly modified textual overlaps against the indexed reference repository.
+            Compare your document against the indexed academic repository.
           </p>
-        </div>
-        <div style={{ display: 'flex', gap: 10 }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onNavigate('repository')}
-          >
-            <BookOpen size={16} /> Manage Repository
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => onNavigate('visualizer')}
-          >
-            <Sparkles size={16} /> DSA Visualizer
-          </button>
-        </div>
-      </div>
-
-      {/* Repository Summary Stats */}
-      <div className="grid-4" style={{ marginBottom: 22 }}>
-        <div className="stat-card">
-          <div className="stat-label">Indexed Reference Papers</div>
-          <div className="stat-value">{stats ? stats.total_papers : '—'}</div>
-          <div className="stat-hint">
-            {stats
-              ? `${stats.real_academic_papers} arXiv · ${stats.uploaded_references} uploaded · ${stats.synthetic_demo_papers} synthetic`
-              : 'Loading repository stats…'}
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Unique Fingerprints</div>
-          <div className="stat-value">
-            {stats ? stats.unique_fingerprints.toLocaleString() : '—'}
-          </div>
-          <div className="stat-hint">
-            {stats
-              ? `${stats.total_fingerprint_postings.toLocaleString()} hash-table postings`
-              : 'Inverted index keys'}
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Indexed Word Tokens</div>
-          <div className="stat-value">
-            {stats ? stats.total_tokens_indexed.toLocaleString() : '—'}
-          </div>
-          <div className="stat-hint">Full-text normalized academic corpus</div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Default DSA Parameters</div>
-          <div className="stat-value">
-            k={stats?.default_k ?? 5}, w={stats?.default_w ?? 4}
-          </div>
-          <div className="stat-hint">
-            Min passage: {stats?.default_min_passage_length ?? 8} words (Rabin–Karp + Winnowing)
-          </div>
         </div>
       </div>
 
       {stats && stats.total_papers === 0 && (
-        <div className="alert alert-warning">
-          <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-          <div>
-            <strong>Reference repository is currently empty.</strong> Upload reference papers or
-            import open-access arXiv papers from the{' '}
-            <button
-              type="button"
-              onClick={() => onNavigate('repository')}
-              style={{
-                background: 'none',
-                border: 'none',
-                color: 'var(--brand)',
-                fontWeight: 700,
-                cursor: 'pointer',
-                padding: 0,
-                textDecoration: 'underline',
-              }}
-            >
-              Reference Repository
-            </button>{' '}
-            tab before analyzing submissions.
-          </div>
+        <div className="notice" role="status">
+          The reference repository is currently empty. Add papers in the{' '}
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => onNavigate('repository')}
+          >
+            Repository
+          </button>{' '}
+          before running a similarity check.
         </div>
       )}
 
-      <div className="grid-2" style={{ alignItems: 'start' }}>
-        {/* Main Submission Form */}
-        <div className="card">
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: 10,
-              marginBottom: 16,
+      {/* Main Document Submission Form */}
+      <section className="panel" aria-label="Check a document">
+        <div className="tab-bar" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'paste'}
+            className={`tab-btn ${mode === 'paste' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('paste');
+              setError('');
             }}
           >
-            <h2 className="card-title" style={{ margin: 0 }}>
-              <FileText size={18} /> Submit Document for Similarity Check
-            </h2>
-            <div className="tabs">
-              <button
-                type="button"
-                className={`tab-btn ${mode === 'paste' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('paste');
-                  setError('');
-                }}
-              >
-                Paste Text
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${mode === 'upload' ? 'active' : ''}`}
-                onClick={() => {
-                  setMode('upload');
-                  setError('');
-                }}
-              >
-                Upload File
-              </button>
-            </div>
+            Paste text
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'upload'}
+            className={`tab-btn ${mode === 'upload' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('upload');
+              setError('');
+            }}
+          >
+            Upload document
+          </button>
+        </div>
+
+        {error && (
+          <div className="notice notice-error" role="alert">
+            {error}
+          </div>
+        )}
+
+        <form onSubmit={handleAnalyze}>
+          <div className="form-group">
+            <label className="form-label" htmlFor="submission-title">
+              Document title (optional)
+            </label>
+            <input
+              id="submission-title"
+              className="input"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Untitled document"
+            />
           </div>
 
-          {error && (
-            <div className="alert alert-error" role="alert">
-              <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-              <span>{error}</span>
+          {mode === 'paste' ? (
+            <div className="form-group">
+              <div className="form-label-row">
+                <label className="form-label" htmlFor="submission-text">
+                  Document text
+                </label>
+                <span className="word-count" data-testid="live-word-count">
+                  {wordCount.toLocaleString()} {wordCount === 1 ? 'word' : 'words'}
+                </span>
+              </div>
+              <textarea
+                id="submission-text"
+                className="textarea"
+                value={pastedText}
+                onChange={(e) => setPastedText(e.target.value)}
+                placeholder="Paste manuscript text, sections, or excerpts here..."
+              />
+            </div>
+          ) : (
+            <div className="form-group">
+              <label className="form-label" htmlFor="submission-file">
+                Document file (.pdf, .docx, .txt — max 25 MB)
+              </label>
+              <input
+                ref={fileInputRef}
+                id="submission-file"
+                type="file"
+                accept=".pdf,.docx,.txt"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0] || null;
+                  setSelectedFile(f);
+                  setError('');
+                }}
+              />
+
+              {selectedFile ? (
+                <div className="file-selected-row">
+                  <div>
+                    <div className="file-selected-name">{selectedFile.name}</div>
+                    <div className="file-selected-meta">
+                      {(selectedFile.size / 1024).toFixed(1)} KB
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 8, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      Change file
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-danger-text"
+                      onClick={handleRemoveFile}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <label htmlFor="submission-file" className="file-dropzone">
+                  <div style={{ fontWeight: 600, color: 'var(--text)' }}>
+                    Choose a PDF, DOCX, or TXT file
+                  </div>
+                  <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 4 }}>
+                    Multi-page PDF files preserve page numbers for passage review.
+                  </div>
+                </label>
+              )}
             </div>
           )}
 
-          <form onSubmit={handleAnalyze}>
-            <div className="form-group">
-              <label className="form-label" htmlFor="submission-title">
-                Submission Title (optional)
-              </label>
-              <input
-                id="submission-title"
-                className="input"
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g., Literature Review Draft — Section 2"
-              />
-            </div>
-
-            {mode === 'paste' ? (
-              <div className="form-group">
-                <label className="form-label" htmlFor="submission-text">
-                  Academic Text
-                </label>
-                <textarea
-                  id="submission-text"
-                  className="textarea"
-                  value={pastedText}
-                  onChange={(e) => setPastedText(e.target.value)}
-                  placeholder="Paste academic paragraphs, abstracts, or full manuscript text here..."
-                />
-              </div>
-            ) : (
-              <div className="form-group">
-                <label className="form-label">Upload Paper (.pdf, .docx, .txt — max 25 MB)</label>
-                <label className="dropzone" style={{ display: 'block' }}>
-                  <input
-                    type="file"
-                    accept=".pdf,.docx,.txt"
-                    style={{ display: 'none' }}
-                    onChange={(e) => {
-                      const f = e.target.files?.[0] || null;
-                      setSelectedFile(f);
-                      setError('');
-                    }}
-                  />
-                  <FileUp size={28} style={{ color: 'var(--brand)', marginBottom: 8 }} />
-                  <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>
-                    {selectedFile ? selectedFile.name : 'Click to choose a PDF, DOCX, or TXT file'}
-                  </div>
-                  <div style={{ fontSize: '0.82rem', color: 'var(--ink-muted)', marginTop: 4 }}>
-                    {selectedFile
-                      ? `${(selectedFile.size / 1024).toFixed(1)} KB selected`
-                      : 'Multi-page PDFs retain page numbers and exact character offsets'}
-                  </div>
-                </label>
-              </div>
-            )}
-
-            {/* Exclusion Toggles */}
-            <div
-              style={{
-                padding: '12px 14px',
-                background: 'var(--surface-muted)',
-                borderRadius: 8,
-                marginBottom: 14,
-              }}
-            >
-              <div className="checkbox-row" style={{ marginBottom: showAdvanced ? 12 : 0 }}>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={enableLcs}
-                    onChange={(e) => setEnableLcs(e.target.checked)}
-                  />
-                  Enable bounded LCS (modified passages)
-                </label>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={excludeBibliography}
-                    onChange={(e) => setExcludeBibliography(e.target.checked)}
-                  />
-                  Exclude bibliography section
-                </label>
-                <label className="checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={excludeQuotes}
-                    onChange={(e) => setExcludeQuotes(e.target.checked)}
-                  />
-                  Exclude quoted text
-                </label>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setShowAdvanced(!showAdvanced)}
-                style={{
-                  marginTop: 8,
-                  background: 'none',
-                  border: 'none',
-                  color: 'var(--brand)',
-                  fontSize: '0.82rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  padding: 0,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                }}
-              >
-                <Sliders size={14} />{' '}
-                {showAdvanced ? 'Hide DSA parameters' : 'Configure DSA parameters (k, w, min length)'}
-              </button>
-
-              {showAdvanced && (
-                <div className="grid-3" style={{ marginTop: 12 }}>
-                  <div>
-                    <label className="form-label" htmlFor="param-k">
-                      k-gram Size (k)
-                    </label>
-                    <input
-                      id="param-k"
-                      type="number"
-                      min={2}
-                      max={12}
-                      className="input"
-                      value={k}
-                      onChange={(e) => setK(Number(e.target.value))}
-                    />
-                  </div>
-                  <div>
-                    <label className="form-label" htmlFor="param-w">
-                      Winnowing Window (w)
-                    </label>
-                    <input
-                      id="param-w"
-                      type="number"
-                      min={1}
-                      max={12}
-                      className="input"
-                      value={w}
-                      onChange={(e) => setW(Number(e.target.value))}
-                    />
-                  </div>
-                  <div>
-                    <label className="form-label" htmlFor="param-minlen">
-                      Min Passage Words
-                    </label>
-                    <input
-                      id="param-minlen"
-                      type="number"
-                      min={3}
-                      max={50}
-                      className="input"
-                      value={minPassageLength}
-                      onChange={(e) => setMinPassageLength(Number(e.target.value))}
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-
+          {/* Collapsed Analysis Settings */}
+          <div className="settings-section">
             <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={loading}
-              style={{ width: '100%' }}
+              type="button"
+              className="settings-toggle"
+              aria-expanded={showSettings}
+              onClick={() => setShowSettings((prev) => !prev)}
             >
-              {loading ? (
-                <>
-                  <span className="spinner" /> Running Rabin–Karp, Winnowing & LCS Analysis…
-                </>
-              ) : (
-                <>
-                  <Play size={16} /> Start Similarity Analysis
-                </>
-              )}
+              <span>{showSettings ? '▾' : '▸'}</span>
+              <span>Analysis settings</span>
             </button>
-          </form>
-        </div>
 
-        {/* Recent Reports + Academic Notice */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="card">
-            <h2 className="card-title">
-              <Clock size={18} /> Recent Similarity Reports
-            </h2>
-            {!recentReports || recentReports.length === 0 ? (
-              <p style={{ color: 'var(--ink-secondary)', fontSize: '0.9rem', margin: 0 }}>
-                No reports generated yet. Submit a document on the left to create your first
-                side-by-side similarity report.
-              </p>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Submission</th>
-                      <th>Overall</th>
-                      <th>Exact / LCS</th>
-                      <th>Sources</th>
-                      <th />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {recentReports.map((rep) => (
-                      <tr key={rep.id}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>{rep.submission_title}</div>
-                          <div style={{ fontSize: '0.76rem', color: 'var(--ink-muted)' }}>
-                            {rep.submission_format.toUpperCase()} ·{' '}
-                            {new Date(rep.created_at).toLocaleString()}
-                          </div>
-                        </td>
-                        <td style={{ fontWeight: 700 }}>{rep.overall_similarity.toFixed(1)}%</td>
-                        <td style={{ fontSize: '0.82rem', color: 'var(--ink-secondary)' }}>
-                          {rep.exact_similarity.toFixed(1)}% / +{rep.additional_approx_similarity.toFixed(1)}%
-                        </td>
-                        <td>{rep.source_count}</td>
-                        <td>
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => onOpenReport(rep.id)}
-                          >
-                            Open
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+            {showSettings && (
+              <div className="settings-body">
+                <div className="checkbox-stack">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={enableLcs}
+                      onChange={(e) => setEnableLcs(e.target.checked)}
+                    />
+                    Detect modified passages
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={excludeBibliography}
+                      onChange={(e) => setExcludeBibliography(e.target.checked)}
+                    />
+                    Exclude bibliography section
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={excludeQuotes}
+                      onChange={(e) => setExcludeQuotes(e.target.checked)}
+                    />
+                    Exclude quoted text
+                  </label>
+                </div>
+
+                <div className="advanced-subsection">
+                  <button
+                    type="button"
+                    className="settings-toggle"
+                    aria-expanded={showAdvanced}
+                    onClick={() => setShowAdvanced((prev) => !prev)}
+                  >
+                    <span>{showAdvanced ? '▾' : '▸'}</span>
+                    <span>Advanced settings</span>
+                  </button>
+
+                  {showAdvanced && (
+                    <div className="form-grid-3" style={{ marginTop: 12 }}>
+                      <div>
+                        <label className="form-label" htmlFor="param-k">
+                          k-gram size (k)
+                        </label>
+                        <input
+                          id="param-k"
+                          type="number"
+                          min={2}
+                          max={12}
+                          className="input"
+                          value={k}
+                          onChange={(e) => setK(Number(e.target.value))}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" htmlFor="param-w">
+                          Winnowing window (w)
+                        </label>
+                        <input
+                          id="param-w"
+                          type="number"
+                          min={1}
+                          max={12}
+                          className="input"
+                          value={w}
+                          onChange={(e) => setW(Number(e.target.value))}
+                        />
+                      </div>
+                      <div>
+                        <label className="form-label" htmlFor="param-minlen">
+                          Minimum passage words
+                        </label>
+                        <input
+                          id="param-minlen"
+                          type="number"
+                          min={3}
+                          max={50}
+                          className="input"
+                          value={minPassageLength}
+                          onChange={(e) => setMinPassageLength(Number(e.target.value))}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
 
-          <div className="alert alert-info" style={{ marginBottom: 0 }}>
-            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-            <div style={{ fontSize: '0.84rem' }}>
-              <strong>Scope & Academic Integrity Notice:</strong> ScholarTrace checks submissions
-              only against papers indexed in this local repository. Similarity percentages quantify
-              lexical overlap (exact matches + bounded LCS aligned tokens) and are{' '}
-              <strong>not</strong> definitive evidence of plagiarism.
-            </div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading ? 'Checking similarity…' : 'Check similarity'}
+            </button>
           </div>
+        </form>
+      </section>
+
+      {/* Five Most Recent Reports Below Submission Form */}
+      <section style={{ marginTop: 28 }} aria-label="Recent reports">
+        <div className="section-header">
+          <h2 className="section-heading">Recent reports</h2>
+          {recentReports.length > 0 && (
+            <button
+              type="button"
+              className="link-btn"
+              onClick={() => onNavigate('history')}
+            >
+              View all history
+            </button>
+          )}
         </div>
-      </div>
+
+        {fiveRecentReports.length === 0 ? (
+          <div className="panel-tight">
+            <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: '0.88rem' }}>
+              No reports yet. Submit a document above to generate a similarity report.
+            </p>
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Document title</th>
+                  <th>Submission date</th>
+                  <th className="col-num">Similarity</th>
+                  <th className="col-num">Sources</th>
+                  <th className="col-action" />
+                </tr>
+              </thead>
+              <tbody>
+                {fiveRecentReports.map((rep) => (
+                  <tr key={rep.id}>
+                    <td style={{ fontWeight: 500 }}>{rep.submission_title}</td>
+                    <td style={{ color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}>
+                      {formatShortDate(rep.created_at)}
+                    </td>
+                    <td className="col-num" style={{ fontWeight: 600 }}>
+                      {Number(rep.overall_similarity || 0).toFixed(1)}%
+                    </td>
+                    <td className="col-num">{rep.source_count ?? 0}</td>
+                    <td className="col-action">
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => onOpenReport(rep.id)}
+                      >
+                        Open
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

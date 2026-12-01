@@ -1,12 +1,12 @@
 export const SOURCE_COLORS = [
-  { bg: '#fee2e2', border: '#ef4444', text: '#991b1b', dot: '#dc2626' },
-  { bg: '#dbeafe', border: '#3b82f6', text: '#1e40af', dot: '#2563eb' },
-  { bg: '#dcfce7', border: '#22c55e', text: '#166534', dot: '#16a34a' },
-  { bg: '#f3e8ff', border: '#a855f7', text: '#6b21a8', dot: '#9333ea' },
-  { bg: '#ffedd5', border: '#f97316', text: '#9a3412', dot: '#ea580c' },
-  { bg: '#ccfbf1', border: '#14b8a6', text: '#115e59', dot: '#0d9488' },
-  { bg: '#fce7f3', border: '#ec4899', text: '#9d174d', dot: '#db2777' },
-  { bg: '#e0e7ff', border: '#6366f1', text: '#3730a3', dot: '#4f46e5' },
+  { bg: '#E3EFE9', border: '#8AB09F', text: '#243E35', dot: '#3D6B59' },
+  { bg: '#E4ECF5', border: '#8AA6C4', text: '#233D5A', dot: '#4A6D94' },
+  { bg: '#F5ECDC', border: '#C9AE82', text: '#5C431C', dot: '#9A7842' },
+  { bg: '#F4E4E6', border: '#C7969C', text: '#632B32', dot: '#96545D' },
+  { bg: '#ECE8F4', border: '#A79CC2', text: '#3E335A', dot: '#6E6191' },
+  { bg: '#E1EFF0', border: '#83B0B4', text: '#1E4A4E', dot: '#447A7F' },
+  { bg: '#F6EAE2', border: '#CBA187', text: '#613C24', dot: '#996A4C' },
+  { bg: '#E9EDF2', border: '#99A7B5', text: '#2E3B49', dot: '#5B6C7D' },
 ];
 
 export function getSourceColor(colorIndex = 0) {
@@ -15,13 +15,7 @@ export function getSourceColor(colorIndex = 0) {
 }
 
 export function formatSourceTypeLabel(sourceType) {
-  if (sourceType === 'arxiv_open_access') return 'Published Open-Access (arXiv)';
-  if (sourceType === 'synthetic_demo') return 'Synthetic Demo Fixture';
-  return 'Uploaded Reference';
-}
-
-export function getSourceTypeBadgeClass(sourceType) {
-  if (sourceType === 'arxiv_open_access') return 'badge badge-arxiv';
-  if (sourceType === 'synthetic_demo') return 'badge badge-synthetic';
-  return 'badge badge-uploaded';
+  if (sourceType === 'arxiv_open_access') return 'arXiv';
+  if (sourceType === 'synthetic_demo') return 'Demo fixture';
+  return 'Uploaded';
 }

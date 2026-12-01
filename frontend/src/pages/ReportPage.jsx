@@ -1,26 +1,34 @@
-import React, { useMemo, useState } from 'react';
-import {
-  AlertTriangle,
-  Download,
-  ExternalLink,
-  Filter,
-  Info,
-  Printer,
-  ShieldAlert,
-} from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PassageInspector from '../components/PassageInspector';
-import {
-  formatSourceTypeLabel,
-  getSourceColor,
-  getSourceTypeBadgeClass,
-} from '../components/HighlightPalette';
+import { formatSourceTypeLabel, getSourceColor } from '../components/HighlightPalette';
 import { getExportReportUrl } from '../services/api';
+
+function formatReportDate(isoString) {
+  if (!isoString) return '';
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return isoString;
+  return d.toLocaleString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 export default function ReportPage({ report, onNavigate }) {
   const [matchTypeFilter, setMatchTypeFilter] = useState('all'); // 'all' | 'exact' | 'potential_modified'
   const [sourceFilter, setSourceFilter] = useState('all'); // 'all' | doc_id
   const [selectedPassageIds, setSelectedPassageIds] = useState([]);
   const [activePassageId, setActivePassageId] = useState(null);
+  const markRefs = useRef({});
+
+  useEffect(() => {
+    setMatchTypeFilter('all');
+    setSourceFilter('all');
+    setSelectedPassageIds([]);
+    setActivePassageId(null);
+  }, [report?.report_id]);
 
   const passageById = useMemo(() => {
     const map = {};
@@ -43,7 +51,6 @@ export default function ReportPage({ report, onNavigate }) {
     [filteredPassages]
   );
 
-  // Build page-grouped segments from backend highlight_segments so page numbers are visible
   const pageBlocks = useMemo(() => {
     if (!report) return [];
     const spans = report.page_spans?.length
@@ -78,26 +85,53 @@ export default function ReportPage({ report, onNavigate }) {
     return [];
   }, [selectedPassageIds, passageById]);
 
+  const activeFilterIndex = useMemo(() => {
+    if (!activePassageId) return -1;
+    return filteredPassages.findIndex((p) => p.passage_id === activePassageId);
+  }, [filteredPassages, activePassageId]);
+
   if (!report) {
     return (
-      <div className="card">
-        <h2 className="card-title">No Similarity Report Loaded</h2>
-        <p style={{ color: 'var(--ink-secondary)' }}>
-          Analyze a document from the Dashboard or open a recent report to view color-coded
-          highlights and side-by-side source comparisons.
-        </p>
-        <button
-          type="button"
-          className="btn btn-primary"
-          onClick={() => onNavigate?.('dashboard')}
-        >
-          Go to Dashboard
-        </button>
+      <div className="page-narrow">
+        <div className="panel">
+          <h1 className="page-title" style={{ marginBottom: 8 }}>
+            No report selected
+          </h1>
+          <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>
+            Check a document or open a saved report from History to review highlighted passages and
+            matching sources.
+          </p>
+          <div style={{ display: 'flex', gap: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onNavigate?.('dashboard')}
+            >
+              New analysis
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => onNavigate?.('history')}
+            >
+              Open history
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
 
   const { summary, exclusions, algorithm_metrics: metrics, ranked_sources: sources } = report;
+  const activeSourceObj =
+    sourceFilter !== 'all' ? sources.find((s) => s.doc_id === sourceFilter) : null;
+
+  function scrollToPassage(passageId) {
+    const el = markRefs.current[passageId];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
 
   function handleSegmentClick(matchingIds) {
     if (!matchingIds.length) return;
@@ -105,9 +139,14 @@ export default function ReportPage({ report, onNavigate }) {
     setActivePassageId(matchingIds[0]);
   }
 
-  function handleSourceCardClick(docId) {
+  function handleSourceSelect(docId) {
     const nextFilter = sourceFilter === docId ? 'all' : docId;
     setSourceFilter(nextFilter);
+    if (nextFilter === 'all') {
+      setSelectedPassageIds([]);
+      setActivePassageId(null);
+      return;
+    }
     const firstMatch = (report.passages || []).find(
       (p) =>
         p.doc_id === docId &&
@@ -116,189 +155,155 @@ export default function ReportPage({ report, onNavigate }) {
     if (firstMatch) {
       setSelectedPassageIds([firstMatch.passage_id]);
       setActivePassageId(firstMatch.passage_id);
+      setTimeout(() => scrollToPassage(firstMatch.passage_id), 0);
     }
   }
 
-  const overallColor =
-    summary.overall_similarity_percent >= 40
-      ? 'var(--accent-rose)'
-      : summary.overall_similarity_percent >= 15
-      ? 'var(--accent-amber)'
-      : 'var(--accent-emerald)';
+  function handleStepPassage(delta) {
+    if (!filteredPassages.length) return;
+    let nextIdx;
+    if (activeFilterIndex === -1) {
+      nextIdx = delta > 0 ? 0 : filteredPassages.length - 1;
+    } else {
+      nextIdx = (activeFilterIndex + delta + filteredPassages.length) % filteredPassages.length;
+    }
+    const target = filteredPassages[nextIdx];
+    setSelectedPassageIds([target.passage_id]);
+    setActivePassageId(target.passage_id);
+    scrollToPassage(target.passage_id);
+  }
+
+  function handleClearSelection() {
+    setSelectedPassageIds([]);
+    setActivePassageId(null);
+  }
+
+  const hasMultiplePages = pageBlocks.length > 1;
+  markRefs.current = {};
 
   return (
     <div>
-      {/* Header + Actions */}
-      <div className="page-header">
+      {/* Report Top Header */}
+      <div className="report-topbar">
         <div>
           <h1 className="page-title">{report.submission_title}</h1>
-          <p className="page-subtitle">
-            Report ID: <span className="mono">{report.report_id}</span> ·{' '}
-            {report.submission_format.toUpperCase()} ({report.page_count} page
-            {report.page_count === 1 ? '' : 's'}) · Generated{' '}
-            {new Date(report.created_at).toLocaleString()}
-          </p>
+          <div className="report-meta">
+            {report.submission_format.toUpperCase()} · {report.page_count}{' '}
+            {report.page_count === 1 ? 'page' : 'pages'} · {formatReportDate(report.created_at)}
+          </div>
         </div>
-        <div className="no-print" style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+        <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           <a
             href={getExportReportUrl(report.report_id)}
             download={`scholartrace_report_${report.report_id}.json`}
-            className="btn btn-secondary"
+            className="btn btn-secondary btn-sm"
           >
-            <Download size={16} /> Export JSON
+            Export JSON
           </a>
-          <button type="button" className="btn btn-primary" onClick={() => window.print()}>
-            <Printer size={16} /> Print Report
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => window.print()}
+          >
+            Print
           </button>
-        </div>
-      </div>
-
-      {/* Academic Integrity Disclaimer */}
-      <div className="alert alert-warning">
-        <ShieldAlert size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-        <div>
-          <strong>Interpretation Notice:</strong> {report.disclaimer}
         </div>
       </div>
 
       {/* Active Exclusions Notice */}
       {(exclusions.exclude_bibliography || exclusions.exclude_quotes) && (
-        <div className="alert alert-info">
-          <Info size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-          <div>
-            <strong>Exclusions Active:</strong>{' '}
-            {exclusions.exclude_bibliography &&
-              `Bibliography excluded (${exclusions.excluded_bibliography_tokens} tokens). `}
-            {exclusions.exclude_quotes &&
-              `Quoted text excluded (${exclusions.excluded_quote_tokens} tokens). `}
-            {summary.denominator_note}
-          </div>
+        <div className="notice">
+          <strong>Active exclusions:</strong>{' '}
+          {exclusions.exclude_bibliography &&
+            `Bibliography excluded (${exclusions.excluded_bibliography_tokens} words). `}
+          {exclusions.exclude_quotes &&
+            `Quoted text excluded (${exclusions.excluded_quote_tokens} words). `}
+          {summary.denominator_note}
         </div>
       )}
 
-      {/* Top Metrics Strip */}
-      <div className="grid-4" style={{ marginBottom: 18 }}>
-        <div className="stat-card" style={{ borderTop: `4px solid ${overallColor}` }}>
-          <div className="stat-label">Overall Text Similarity</div>
-          <div
-            className="stat-value"
-            style={{ fontSize: '2.15rem', color: overallColor }}
-            data-testid="overall-similarity-value"
-          >
-            {summary.overall_similarity_percent.toFixed(2)}%
-          </div>
-          <div className="stat-hint">
-            {summary.unique_total_matched_tokens} / {summary.eligible_query_tokens} eligible words
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Exact Matching</div>
-          <div className="stat-value">{summary.exact_similarity_percent.toFixed(2)}%</div>
-          <div className="stat-hint">
-            {summary.unique_exact_matched_tokens} unique tokens · {summary.exact_passage_count}{' '}
-            passage(s)
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Additional Modified (LCS)</div>
-          <div className="stat-value">
-            +{summary.additional_approx_similarity_percent.toFixed(2)}%
-          </div>
-          <div className="stat-hint">
-            {summary.unique_additional_approx_tokens} aligned tokens ·{' '}
-            {summary.modified_passage_count} passage(s)
-          </div>
-        </div>
-        <div className="stat-card">
-          <div className="stat-label">Matching Sources & DSA</div>
-          <div className="stat-value">{summary.matching_sources_count}</div>
-          <div className="stat-hint">
-            {metrics.candidate_doc_count}/{metrics.total_indexed_docs} candidates ·{' '}
-            {metrics.execution_time_ms.toFixed(1)} ms
-          </div>
-        </div>
-      </div>
-
-      {/* Filter Bar */}
-      <div
-        className="card no-print"
-        style={{
-          padding: '12px 16px',
-          marginBottom: 18,
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: 12,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span
-            style={{
-              fontSize: '0.84rem',
-              fontWeight: 600,
-              color: 'var(--ink-secondary)',
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <Filter size={15} /> Filter Matches:
-          </span>
-          <div className="tabs">
-            <button
-              type="button"
-              className={`tab-btn ${matchTypeFilter === 'all' ? 'active' : ''}`}
-              onClick={() => setMatchTypeFilter('all')}
-            >
-              All ({report.passages.length})
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${matchTypeFilter === 'exact' ? 'active' : ''}`}
-              onClick={() => setMatchTypeFilter('exact')}
-            >
-              Exact ({summary.exact_passage_count})
-            </button>
-            <button
-              type="button"
-              className={`tab-btn ${matchTypeFilter === 'potential_modified' ? 'active' : ''}`}
-              onClick={() => setMatchTypeFilter('potential_modified')}
-            >
-              Potential Modified ({summary.modified_passage_count})
-            </button>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <label htmlFor="source-filter-select" style={{ fontSize: '0.84rem', fontWeight: 600 }}>
-            Source:
-          </label>
-          <select
-            id="source-filter-select"
-            className="select"
-            style={{ width: 'auto', minWidth: 220 }}
-            value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value)}
-          >
-            <option value="all">All Matching Sources ({sources.length})</option>
-            {sources.map((s) => (
-              <option key={s.doc_id} value={s.doc_id}>
-                #{s.rank} {s.title.slice(0, 48)} ({s.total_similarity_percent.toFixed(1)}%)
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Main Split Workspace */}
+      {/* 70 / 30 Document Review Layout */}
       <div className="report-workspace">
-        {/* Left: Highlighted Extracted Text */}
+        {/* Left Section (~70%): Document Reader */}
         <div>
-          <div className="document-canvas" data-testid="highlighted-document">
+          <div className="report-doc-toolbar no-print">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              <div className="filter-group" role="group" aria-label="Filter passage matches">
+                <button
+                  type="button"
+                  className={`filter-btn ${matchTypeFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setMatchTypeFilter('all')}
+                >
+                  All ({report.passages.length})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-btn ${matchTypeFilter === 'exact' ? 'active' : ''}`}
+                  onClick={() => setMatchTypeFilter('exact')}
+                >
+                  Exact ({summary.exact_passage_count})
+                </button>
+                <button
+                  type="button"
+                  className={`filter-btn ${matchTypeFilter === 'potential_modified' ? 'active' : ''}`}
+                  onClick={() => setMatchTypeFilter('potential_modified')}
+                >
+                  Modified ({summary.modified_passage_count})
+                </button>
+              </div>
+
+              {activeSourceObj && (
+                <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                  Source [{activeSourceObj.rank}] ·{' '}
+                  <button
+                    type="button"
+                    className="link-btn"
+                    style={{ fontSize: '0.82rem' }}
+                    onClick={() => setSourceFilter('all')}
+                  >
+                    Clear filter
+                  </button>
+                </span>
+              )}
+            </div>
+
+            {filteredPassages.length > 0 && (
+              <div className="passage-nav">
+                <span>
+                  {activeFilterIndex >= 0
+                    ? `Passage ${activeFilterIndex + 1} of ${filteredPassages.length}`
+                    : `${filteredPassages.length} matching ${
+                        filteredPassages.length === 1 ? 'passage' : 'passages'
+                      }`}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => handleStepPassage(-1)}
+                  aria-label="Previous matching passage"
+                >
+                  Prev
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => handleStepPassage(1)}
+                  aria-label="Next matching passage"
+                >
+                  Next
+                </button>
+              </div>
+            )}
+          </div>
+
+          <article
+            className="document-canvas"
+            data-testid="highlighted-document"
+            aria-label="Submitted document text"
+          >
             {pageBlocks.map((pb) => (
               <div key={pb.page}>
-                <div className="page-divider">Page {pb.page}</div>
+                {hasMultiplePages && <div className="page-divider">Page {pb.page}</div>}
                 {pb.segments.map((seg) => {
                   if (!seg.primary) {
                     return <span key={seg.key}>{seg.text}</span>;
@@ -306,13 +311,26 @@ export default function ReportPage({ report, onNavigate }) {
                   const color = getSourceColor(seg.primary.color_index);
                   const isSelected = seg.matchingIds.includes(activePassageId);
                   const isModified = seg.primary.match_type === 'potential_modified';
-                  const distinctSources = new Set(
-                    seg.matchingIds.map((id) => passageById[id]?.doc_id)
-                  ).size;
+                  const distinctRanks = Array.from(
+                    new Set(
+                      seg.matchingIds
+                        .map((id) => passageById[id]?.source_rank)
+                        .filter((r) => r != null)
+                    )
+                  ).sort((a, b) => a - b);
 
                   return (
                     <mark
                       key={seg.key}
+                      ref={(el) => {
+                        if (el) {
+                          for (const id of seg.matchingIds) {
+                            if (!markRefs.current[id]) {
+                              markRefs.current[id] = el;
+                            }
+                          }
+                        }
+                      }}
                       role="button"
                       tabIndex={0}
                       data-testid={`highlight-segment-${seg.primary.passage_id}`}
@@ -321,11 +339,10 @@ export default function ReportPage({ report, onNavigate }) {
                       }`}
                       style={{
                         backgroundColor: color.bg,
-                        color: 'inherit',
                       }}
                       title={`${seg.primary.paper_title} (${
-                        isModified ? 'Potential Modified · LCS' : 'Exact Match'
-                      }) — Click to compare side by side`}
+                        isModified ? 'Modified passage' : 'Exact match'
+                      }) — Click to inspect`}
                       onClick={() => handleSegmentClick(seg.matchingIds)}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' || e.key === ' ') {
@@ -335,169 +352,174 @@ export default function ReportPage({ report, onNavigate }) {
                       }}
                     >
                       {seg.text}
-                      {distinctSources > 1 && (
-                        <sup className="multi-source-sup">{distinctSources} sources</sup>
-                      )}
+                      <sup
+                        className="source-ref-num"
+                        style={{
+                          backgroundColor: color.bg,
+                          border: `1px solid ${color.border}`,
+                          color: color.text,
+                        }}
+                      >
+                        {distinctRanks.join(', ')}
+                      </sup>
                     </mark>
                   );
                 })}
               </div>
             ))}
-          </div>
-          <p
-            style={{
-              fontSize: '0.78rem',
-              color: 'var(--ink-muted)',
-              marginTop: 8,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <AlertTriangle size={13} /> {report.highlighting_note}
-          </p>
+          </article>
+
+          {report.highlighting_note && (
+            <p className="doc-footnote">{report.highlighting_note}</p>
+          )}
         </div>
 
-        {/* Right: Side-by-Side Inspector + Ranked Source Cards */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+        {/* Right Section (~30%): Summary, Inspector, Ranked Sources */}
+        <aside className="report-sidebar" aria-label="Similarity summary and sources">
+          {/* Compact Summary Block */}
+          <div className="summary-box">
+            <div className="summary-score-row">
+              <span className="summary-score-label">Overall similarity</span>
+              <span
+                className="summary-score-value"
+                data-testid="overall-similarity-value"
+              >
+                {summary.overall_similarity_percent.toFixed(2)}%
+              </span>
+            </div>
+
+            <dl className="summary-metrics">
+              <dt>Matching words</dt>
+              <dd>{summary.unique_total_matched_tokens.toLocaleString()}</dd>
+
+              <dt>Total eligible words</dt>
+              <dd>{summary.eligible_query_tokens.toLocaleString()}</dd>
+
+              <dt>Matching sources</dt>
+              <dd>{summary.matching_sources_count}</dd>
+
+              <dt>Exact / modified</dt>
+              <dd>
+                {summary.exact_similarity_percent.toFixed(1)}% / +
+                {summary.additional_approx_similarity_percent.toFixed(1)}%
+              </dd>
+            </dl>
+          </div>
+
+          {/* Passage Comparison Inspector */}
           <PassageInspector
             matchingPassages={inspectedPassages}
             activePassageId={activePassageId}
             onSelectPassage={setActivePassageId}
+            onClearSelection={handleClearSelection}
           />
 
-          <div className="card">
-            <h3 className="card-title">
-              Ranked Matching Sources ({sources.length})
-              <span
-                style={{
-                  fontSize: '0.74rem',
-                  fontWeight: 500,
-                  color: 'var(--ink-muted)',
-                  marginLeft: 'auto',
-                }}
-              >
-                Sorted via Merge Sort
-              </span>
-            </h3>
-            <p style={{ fontSize: '0.78rem', color: 'var(--ink-muted)', marginTop: -6 }}>
-              Per-source percentages may sum above overall similarity when multiple papers share
-              overlapping passages; overall similarity uses interval merging to avoid double-counting.
-            </p>
+          {/* Ranked Matching Sources */}
+          <div className="sources-panel">
+            <div className="sources-panel-header">
+              <h2 className="section-heading" style={{ fontSize: '0.9rem' }}>
+                Matching sources ({sources.length})
+              </h2>
+              {sourceFilter !== 'all' && (
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ fontSize: '0.78rem' }}
+                  onClick={() => setSourceFilter('all')}
+                >
+                  Show all
+                </button>
+              )}
+            </div>
 
             {sources.length === 0 ? (
-              <p style={{ color: 'var(--ink-secondary)', fontSize: '0.9rem', margin: 0 }}>
-                No qualifying matching passages (≥ {metrics.min_passage_length} words) were found in
-                the indexed reference corpus.
-              </p>
+              <div style={{ padding: '14px 16px', fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
+                No matching passages of at least {metrics.min_passage_length} words were found in
+                the indexed repository.
+              </div>
             ) : (
-              sources.map((src) => {
-                const color = getSourceColor(src.color_index);
-                const isActive = sourceFilter === src.doc_id;
-                return (
-                  <div
-                    key={src.doc_id}
-                    className={`source-card ${isActive ? 'active' : ''}`}
-                    onClick={() => handleSourceCardClick(src.doc_id)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleSourceCardClick(src.doc_id);
-                      }
-                    }}
-                  >
+              <div>
+                {sources.map((src) => {
+                  const color = getSourceColor(src.color_index);
+                  const isActive = sourceFilter === src.doc_id;
+                  return (
                     <div
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'flex-start',
-                        gap: 10,
+                      key={src.doc_id}
+                      className={`source-item ${isActive ? 'active' : ''}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => handleSourceSelect(src.doc_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSourceSelect(src.doc_id);
+                        }
                       }}
                     >
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                        <span
-                          style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: 6,
-                            background: color.dot,
-                            color: '#ffffff',
-                            fontWeight: 700,
-                            fontSize: '0.78rem',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            flexShrink: 0,
-                          }}
-                        >
-                          {src.rank}
-                        </span>
+                      <div className="source-item-top">
+                        <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', minWidth: 0 }}>
+                          <span
+                            className="source-rank-swatch"
+                            style={{
+                              background: color.bg,
+                              borderColor: color.border,
+                              color: color.text,
+                            }}
+                          >
+                            {src.rank}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="source-item-title">{src.title}</div>
+                            <div className="source-item-meta">
+                              {(src.authors || []).slice(0, 2).join(', ')}
+                              {(src.authors || []).length > 2 ? ' et al.' : ''}
+                              {src.year ? ` (${src.year})` : ''}
+                            </div>
+                          </div>
+                        </div>
+
                         <div>
-                          <div style={{ fontWeight: 600, fontSize: '0.92rem' }}>{src.title}</div>
-                          <div style={{ fontSize: '0.8rem', color: 'var(--ink-secondary)' }}>
-                            {(src.authors || []).slice(0, 3).join(', ')}
-                            {(src.authors || []).length > 3 ? ' et al.' : ''}
-                            {src.year ? ` (${src.year})` : ''}
+                          <div className="source-item-pct">
+                            {src.total_similarity_percent.toFixed(1)}%
+                          </div>
+                          <div className="source-item-words">
+                            {src.total_matched_tokens} words
                           </div>
                         </div>
                       </div>
-                      <div style={{ textAlign: 'right', flexShrink: 0 }}>
-                        <div style={{ fontWeight: 700, fontSize: '1.05rem', color: color.text }}>
-                          {src.total_similarity_percent.toFixed(1)}%
-                        </div>
-                        <div style={{ fontSize: '0.74rem', color: 'var(--ink-muted)' }}>
-                          {src.total_matched_tokens} words
-                        </div>
+
+                      <div className="source-item-footer">
+                        <span>
+                          {formatSourceTypeLabel(src.source_type)} · {src.exact_passage_count} exact
+                          {src.modified_passage_count > 0
+                            ? `, ${src.modified_passage_count} modified`
+                            : ''}
+                        </span>
+                        {src.source_url && (
+                          <a
+                            href={src.source_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            Source
+                          </a>
+                        )}
                       </div>
                     </div>
-
-                    <div
-                      style={{
-                        marginTop: 8,
-                        display: 'flex',
-                        flexWrap: 'wrap',
-                        gap: 6,
-                        alignItems: 'center',
-                      }}
-                    >
-                      <span className={getSourceTypeBadgeClass(src.source_type)}>
-                        {formatSourceTypeLabel(src.source_type)}
-                      </span>
-                      <span className="badge badge-exact">
-                        {src.exact_passage_count} exact ({src.exact_similarity_percent.toFixed(1)}%)
-                      </span>
-                      {src.modified_passage_count > 0 && (
-                        <span className="badge badge-modified">
-                          {src.modified_passage_count} LCS (+
-                          {src.additional_approx_percent.toFixed(1)}%)
-                        </span>
-                      )}
-                      {src.source_url && (
-                        <a
-                          href={src.source_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => e.stopPropagation()}
-                          style={{
-                            fontSize: '0.76rem',
-                            marginLeft: 'auto',
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 3,
-                          }}
-                        >
-                          Paper <ExternalLink size={11} />
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
+                  );
+                })}
+              </div>
             )}
           </div>
-        </div>
+
+          {/* Academic Integrity Disclaimer */}
+          <div className="report-disclaimer">
+            Similarity is calculated against the indexed repository and does not by itself establish
+            plagiarism. Overlapping passages may reflect cited definitions, quotations, or standard
+            academic phrasing.
+          </div>
+        </aside>
       </div>
     </div>
   );

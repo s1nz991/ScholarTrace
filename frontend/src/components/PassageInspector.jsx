@@ -1,10 +1,5 @@
 import React from 'react';
-import { ExternalLink, FileText, Layers } from 'lucide-react';
-import {
-  formatSourceTypeLabel,
-  getSourceColor,
-  getSourceTypeBadgeClass,
-} from './HighlightPalette';
+import { formatSourceTypeLabel, getSourceColor } from './HighlightPalette';
 
 function formatPageRange(start, end) {
   if (!start) return 'p. 1';
@@ -16,16 +11,19 @@ export default function PassageInspector({
   matchingPassages = [],
   activePassageId,
   onSelectPassage,
+  onClearSelection,
 }) {
   if (!matchingPassages.length) {
     return (
-      <div className="card" data-testid="passage-inspector-empty">
-        <h3 className="card-title">
-          <FileText size={18} /> Passage Source Comparison
-        </h3>
-        <p style={{ color: 'var(--ink-secondary)', fontSize: '0.9rem', margin: 0 }}>
-          Click any highlighted passage in the submitted document (or choose a source card below) to
-          inspect the exact side-by-side reference passage, page numbers, and bibliographic metadata.
+      <div className="inspector-panel" data-testid="passage-inspector-empty">
+        <div className="inspector-header" style={{ marginBottom: 6 }}>
+          <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
+            Passage comparison
+          </h3>
+        </div>
+        <p style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', margin: 0 }}>
+          Select a highlighted passage in the document or choose a source below to compare the
+          submitted text with the matching reference excerpt.
         </p>
       </div>
     );
@@ -34,59 +32,40 @@ export default function PassageInspector({
   const activePassage =
     matchingPassages.find((p) => p.passage_id === activePassageId) || matchingPassages[0];
   const color = getSourceColor(activePassage.color_index);
+  const isExact = activePassage.match_type === 'exact';
 
   return (
-    <div className="card" data-testid="passage-inspector">
-      <div
-        style={{
-          display: 'flex',
-          justifyContent: 'space-between',
-          alignItems: 'flex-start',
-          gap: 10,
-          marginBottom: 12,
-        }}
-      >
-        <h3 className="card-title" style={{ margin: 0 }}>
-          <FileText size={18} /> Side-by-Side Passage Comparison
+    <div className="inspector-panel" data-testid="passage-inspector">
+      <div className="inspector-header">
+        <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
+          Passage comparison
         </h3>
-        <span
-          className={
-            activePassage.match_type === 'exact' ? 'badge badge-exact' : 'badge badge-modified'
-          }
-        >
-          {activePassage.match_type === 'exact'
-            ? 'Exact Match'
-            : `Potential Modified (LCS · ${Math.round((activePassage.alignment_ratio || 0) * 100)}% aligned)`}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="inspector-type">
+            {isExact
+              ? 'Exact match'
+              : `Modified (${Math.round((activePassage.alignment_ratio || 0) * 100)}% aligned)`}
+          </span>
+          {onClearSelection && (
+            <button
+              type="button"
+              className="link-btn"
+              style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}
+              onClick={onClearSelection}
+            >
+              Close
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Multi-source switcher when more than one source matches the clicked passage */}
       {matchingPassages.length > 1 && (
-        <div
-          style={{
-            marginBottom: 14,
-            padding: 10,
-            borderRadius: 8,
-            background: 'var(--surface-muted)',
-            border: '1px solid var(--border)',
-          }}
-          data-testid="multi-source-switcher"
-        >
-          <div
-            style={{
-              fontSize: '0.76rem',
-              fontWeight: 700,
-              textTransform: 'uppercase',
-              color: 'var(--ink-secondary)',
-              marginBottom: 6,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-            }}
-          >
-            <Layers size={14} /> {matchingPassages.length} matching source passages cover this segment
+        <div className="multi-source-bar" data-testid="multi-source-switcher">
+          <div className="multi-source-label">
+            {matchingPassages.length} sources match this passage
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <div className="multi-source-buttons">
             {matchingPassages.map((p) => {
               const c = getSourceColor(p.color_index);
               const isSelected = p.passage_id === activePassage.passage_id;
@@ -97,13 +76,16 @@ export default function PassageInspector({
                   onClick={() => onSelectPassage(p.passage_id)}
                   className="btn btn-sm"
                   style={{
-                    background: isSelected ? c.dot : '#ffffff',
-                    color: isSelected ? '#ffffff' : 'var(--ink)',
-                    borderColor: c.border,
+                    background: isSelected ? c.bg : '#FFFFFF',
+                    color: isSelected ? c.text : 'var(--text)',
+                    borderColor: isSelected ? c.border : 'var(--border-strong)',
+                    fontWeight: isSelected ? 600 : 400,
+                    padding: '4px 8px',
+                    fontSize: '0.78rem',
                   }}
                 >
-                  #{p.source_rank} {p.paper_title.slice(0, 32)}
-                  {p.paper_title.length > 32 ? '…' : ''}
+                  #{p.source_rank} {p.paper_title.slice(0, 28)}
+                  {p.paper_title.length > 28 ? '…' : ''}
                 </button>
               );
             })}
@@ -111,59 +93,44 @@ export default function PassageInspector({
         </div>
       )}
 
-      {/* Source Metadata Block */}
+      {/* Source Metadata */}
       <div
-        style={{
-          padding: 12,
-          borderRadius: 8,
-          borderLeft: `4px solid ${color.dot}`,
-          background: '#f8fafc',
-          marginBottom: 14,
-        }}
+        className="inspector-source-meta"
+        style={{ borderLeftColor: color.dot }}
       >
-        <div style={{ fontWeight: 700, fontSize: '0.96rem', marginBottom: 4 }}>
-          {activePassage.paper_title}
+        <div style={{ fontWeight: 600, fontSize: '0.88rem', lineHeight: 1.35 }}>
+          [{activePassage.source_rank}] {activePassage.paper_title}
         </div>
-        <div style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)', marginBottom: 6 }}>
-          {(activePassage.authors || []).join(', ') || 'Unknown Author'}
+        <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+          {(activePassage.authors || []).join(', ') || 'Unknown author'}
           {activePassage.year ? ` (${activePassage.year})` : ''}
         </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-          <span className={getSourceTypeBadgeClass(activePassage.source_type)}>
-            {formatSourceTypeLabel(activePassage.source_type)}
-          </span>
-          <span className="badge badge-uploaded">
-            {activePassage.matched_token_count} aligned tokens
-          </span>
-          {activePassage.doi && (
-            <span className="mono" style={{ fontSize: '0.76rem', color: 'var(--ink-secondary)' }}>
-              DOI: {activePassage.doi}
-            </span>
-          )}
+        <div
+          style={{
+            marginTop: 5,
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: '4px 10px',
+            fontSize: '0.78rem',
+            color: 'var(--text-secondary)',
+          }}
+        >
+          <span>{formatSourceTypeLabel(activePassage.source_type)}</span>
+          <span>{activePassage.matched_token_count} matching words</span>
+          {activePassage.doi && <span className="mono">DOI: {activePassage.doi}</span>}
           {activePassage.source_url && (
-            <a
-              href={activePassage.source_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-                fontSize: '0.8rem',
-                fontWeight: 600,
-              }}
-            >
-              Original Paper <ExternalLink size={12} />
+            <a href={activePassage.source_url} target="_blank" rel="noopener noreferrer">
+              View source
             </a>
           )}
         </div>
       </div>
 
-      {/* Side-by-side Submitted vs Reference Excerpts */}
-      <div className="comparison-grid">
+      {/* Submitted vs Reference Excerpts */}
+      <div className="excerpt-stack">
         <div>
-          <div className="excerpt-header">
-            <span>Submitted Passage</span>
+          <div className="excerpt-label">
+            <span>Submitted passage</span>
             <span>
               {formatPageRange(activePassage.query_page_start, activePassage.query_page_end)}
             </span>
@@ -177,8 +144,8 @@ export default function PassageInspector({
           </div>
         </div>
         <div>
-          <div className="excerpt-header">
-            <span>Reference Source Passage</span>
+          <div className="excerpt-label">
+            <span>Reference passage</span>
             <span>
               {formatPageRange(activePassage.source_page_start, activePassage.source_page_end)}
             </span>

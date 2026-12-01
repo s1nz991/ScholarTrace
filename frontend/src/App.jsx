@@ -1,24 +1,24 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookOpen, Cpu, FileCheck2, LayoutDashboard, SearchCheck } from 'lucide-react';
 import DashboardPage from './pages/DashboardPage';
 import RepositoryPage from './pages/RepositoryPage';
+import HistoryPage from './pages/HistoryPage';
 import ReportPage from './pages/ReportPage';
-import VisualizerPage from './pages/VisualizerPage';
 import { fetchRecentReports, fetchReport, fetchStats } from './services/api';
 
 export default function App() {
-  const [page, setPage] = useState('dashboard'); // 'dashboard' | 'repository' | 'report' | 'visualizer'
+  const [page, setPage] = useState('dashboard'); // 'dashboard' | 'repository' | 'history' | 'report'
   const [stats, setStats] = useState(null);
   const [recentReports, setRecentReports] = useState([]);
   const [activeReport, setActiveReport] = useState(null);
+  const [navError, setNavError] = useState('');
 
   const refreshGlobalData = useCallback(async () => {
     try {
-      const [s, r] = await Promise.all([fetchStats(), fetchRecentReports(15)]);
+      const [s, r] = await Promise.all([fetchStats(), fetchRecentReports(50)]);
       setStats(s);
-      setRecentReports(r);
+      setRecentReports(Array.isArray(r) ? r : []);
     } catch {
-      // Errors are surfaced cleanly on individual views
+      // Individual views surface load errors cleanly
     }
   }, []);
 
@@ -26,19 +26,26 @@ export default function App() {
     refreshGlobalData();
   }, [refreshGlobalData]);
 
+  function navigateTo(nextPage) {
+    setNavError('');
+    setPage(nextPage);
+  }
+
   function handleReportReady(report) {
+    setNavError('');
     setActiveReport(report);
     setPage('report');
     refreshGlobalData();
   }
 
   async function handleOpenReport(reportId) {
+    setNavError('');
     try {
       const rep = await fetchReport(reportId);
       setActiveReport(rep);
       setPage('report');
     } catch (err) {
-      alert(err.message || 'Could not load report.');
+      setNavError(err.message || 'Could not load report.');
     }
   }
 
@@ -46,60 +53,77 @@ export default function App() {
     <div>
       <header className="topbar">
         <div className="topbar-inner">
-          <div className="brand" onClick={() => setPage('dashboard')}>
-            <SearchCheck size={22} color="#60a5fa" />
-            <span>ScholarTrace</span>
-            <span className="brand-badge">DSA Engine</span>
-          </div>
+          <button
+            type="button"
+            className="brand"
+            onClick={() => navigateTo('dashboard')}
+          >
+            ScholarTrace
+          </button>
 
           <nav className="nav-links" aria-label="Main navigation">
             <button
               type="button"
               className={`nav-btn ${page === 'dashboard' ? 'active' : ''}`}
-              onClick={() => setPage('dashboard')}
+              aria-current={page === 'dashboard' ? 'page' : undefined}
+              onClick={() => navigateTo('dashboard')}
             >
-              <LayoutDashboard size={16} /> Dashboard
+              New analysis
             </button>
             <button
               type="button"
               className={`nav-btn ${page === 'repository' ? 'active' : ''}`}
-              onClick={() => setPage('repository')}
+              aria-current={page === 'repository' ? 'page' : undefined}
+              onClick={() => navigateTo('repository')}
             >
-              <BookOpen size={16} /> Repository
-              {stats ? ` (${stats.total_papers})` : ''}
+              Repository
             </button>
             <button
               type="button"
-              className={`nav-btn ${page === 'report' ? 'active' : ''}`}
-              onClick={() => setPage('report')}
-              disabled={!activeReport}
+              className={`nav-btn ${page === 'history' ? 'active' : ''}`}
+              aria-current={page === 'history' ? 'page' : undefined}
+              onClick={() => navigateTo('history')}
             >
-              <FileCheck2 size={16} /> Similarity Report
-            </button>
-            <button
-              type="button"
-              className={`nav-btn ${page === 'visualizer' ? 'active' : ''}`}
-              onClick={() => setPage('visualizer')}
-            >
-              <Cpu size={16} /> Algorithm Visualizer
+              History
             </button>
           </nav>
         </div>
       </header>
 
       <main className="page-container">
+        {navError && (
+          <div className="page-narrow">
+            <div className="notice notice-error" role="alert">
+              {navError}
+            </div>
+          </div>
+        )}
+
         {page === 'dashboard' && (
           <DashboardPage
             stats={stats}
             recentReports={recentReports}
             onReportReady={handleReportReady}
             onOpenReport={handleOpenReport}
-            onNavigate={setPage}
+            onNavigate={navigateTo}
           />
         )}
-        {page === 'repository' && <RepositoryPage onCorpusChanged={refreshGlobalData} />}
-        {page === 'report' && <ReportPage report={activeReport} onNavigate={setPage} />}
-        {page === 'visualizer' && <VisualizerPage />}
+
+        {page === 'repository' && (
+          <RepositoryPage stats={stats} onCorpusChanged={refreshGlobalData} />
+        )}
+
+        {page === 'history' && (
+          <HistoryPage
+            reports={recentReports}
+            onOpenReport={handleOpenReport}
+            onNavigate={navigateTo}
+          />
+        )}
+
+        {page === 'report' && (
+          <ReportPage report={activeReport} onNavigate={navigateTo} />
+        )}
       </main>
     </div>
   );

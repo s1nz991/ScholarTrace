@@ -1,29 +1,19 @@
-import React, { useEffect, useState } from 'react';
-import {
-  AlertCircle,
-  CheckCircle2,
-  Database,
-  DownloadCloud,
-  ExternalLink,
-  Search,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   deleteReference,
   fetchReferences,
   importReference,
   uploadReference,
 } from '../services/api';
-import {
-  formatSourceTypeLabel,
-  getSourceTypeBadgeClass,
-} from '../components/HighlightPalette';
+import { formatSourceTypeLabel } from '../components/HighlightPalette';
 
-export default function RepositoryPage({ onCorpusChanged }) {
+export default function RepositoryPage({ stats, onCorpusChanged }) {
   const [papers, setPapers] = useState([]);
   const [search, setSearch] = useState('');
   const [loadingList, setLoadingList] = useState(true);
+
+  // Active inline action panel: null | 'upload' | 'import'
+  const [activePanel, setActivePanel] = useState(null);
 
   // Upload state
   const [uploadFiles, setUploadFiles] = useState([]);
@@ -35,12 +25,13 @@ export default function RepositoryPage({ onCorpusChanged }) {
   const [licenseInfo, setLicenseInfo] = useState('');
   const [sourceType, setSourceType] = useState('uploaded_reference');
   const [uploading, setUploading] = useState(false);
+  const uploadInputRef = useRef(null);
 
-  // Open-access import state
+  // arXiv import state
   const [arxivInput, setArxivInput] = useState('');
   const [importing, setImporting] = useState(false);
 
-  const [feedback, setFeedback] = useState(null); // { type: 'error'|'success', text }
+  const [feedback, setFeedback] = useState(null); // { type: 'error' | 'success', text }
 
   async function loadPapers(query = search) {
     setLoadingList(true);
@@ -58,16 +49,21 @@ export default function RepositoryPage({ onCorpusChanged }) {
     loadPapers('');
   }, []);
 
-  async function handleSearchSubmit(e) {
+  function handleSearchSubmit(e) {
     e.preventDefault();
     loadPapers(search);
+  }
+
+  function handleClearSearch() {
+    setSearch('');
+    loadPapers('');
   }
 
   async function handleUpload(e) {
     e.preventDefault();
     setFeedback(null);
     if (!uploadFiles.length) {
-      setFeedback({ type: 'error', text: 'Please select one or more PDF, DOCX, or TXT files.' });
+      setFeedback({ type: 'error', text: 'Select one or more PDF, DOCX, or TXT files.' });
       return;
     }
 
@@ -78,7 +74,6 @@ export default function RepositoryPage({ onCorpusChanged }) {
     for (const file of uploadFiles) {
       const fd = new FormData();
       fd.append('file', file);
-      // Apply optional explicit metadata when uploading a single file
       if (uploadFiles.length === 1 && title.trim()) fd.append('title', title.trim());
       if (authors.trim()) fd.append('authors', authors.trim());
       if (year.trim()) fd.append('year', year.trim());
@@ -98,6 +93,7 @@ export default function RepositoryPage({ onCorpusChanged }) {
     setUploading(false);
     if (successCount > 0) {
       setUploadFiles([]);
+      if (uploadInputRef.current) uploadInputRef.current.value = '';
       setTitle('');
       setAuthors('');
       setYear('');
@@ -116,8 +112,9 @@ export default function RepositoryPage({ onCorpusChanged }) {
     } else {
       setFeedback({
         type: 'success',
-        text: `Successfully extracted and indexed ${successCount} reference paper(s).`,
+        text: `Indexed ${successCount} reference ${successCount === 1 ? 'paper' : 'papers'}.`,
       });
+      setActivePanel(null);
     }
   }
 
@@ -127,7 +124,7 @@ export default function RepositoryPage({ onCorpusChanged }) {
     if (!arxivInput.trim()) {
       setFeedback({
         type: 'error',
-        text: 'Enter an arXiv ID (e.g. 1706.03762) or https://arxiv.org URL.',
+        text: 'Enter an arXiv ID (for example, 1706.03762) or an arxiv.org URL.',
       });
       return;
     }
@@ -139,8 +136,9 @@ export default function RepositoryPage({ onCorpusChanged }) {
       onCorpusChanged?.();
       setFeedback({
         type: 'success',
-        text: `Imported and indexed full-text paper: "${imported.title}" (${imported.page_count} pages, ${imported.fingerprint_count} fingerprints).`,
+        text: `Imported "${imported.title}" (${imported.page_count} pages).`,
       });
+      setActivePanel(null);
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
     } finally {
@@ -156,7 +154,7 @@ export default function RepositoryPage({ onCorpusChanged }) {
       onCorpusChanged?.();
       setFeedback({
         type: 'success',
-        text: `Removed "${paper.title}" and purged its inverted index postings.`,
+        text: `Removed "${paper.title}" from the repository.`,
       });
     } catch (err) {
       setFeedback({ type: 'error', text: err.message });
@@ -164,44 +162,81 @@ export default function RepositoryPage({ onCorpusChanged }) {
   }
 
   return (
-    <div>
+    <div className="page-narrow">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Academic Paper Reference Repository</h1>
+          <h1 className="page-title">Repository</h1>
           <p className="page-subtitle">
-            Upload local PDF/DOCX/TXT reference papers or import verified open-access full-text
-            papers from arXiv. Every paper is tokenized, fingerprinted via Winnowing, and indexed in
-            SQLite.
+            Indexed reference papers used for document similarity checks.
           </p>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${activePanel === 'upload' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setActivePanel(activePanel === 'upload' ? null : 'upload')}
+          >
+            Upload paper
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${activePanel === 'import' ? 'btn-primary' : 'btn-secondary'}`}
+            onClick={() => setActivePanel(activePanel === 'import' ? null : 'import')}
+          >
+            Import from arXiv
+          </button>
         </div>
       </div>
 
-      {feedback && (
-        <div
-          className={`alert ${feedback.type === 'error' ? 'alert-error' : 'alert-success'}`}
-          role="alert"
-        >
-          {feedback.type === 'error' ? (
-            <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-          ) : (
-            <CheckCircle2 size={18} style={{ flexShrink: 0, marginTop: 2 }} />
-          )}
-          <span>{feedback.text}</span>
+      {/* Compact Repository Statistics Row */}
+      {stats && (
+        <div className="repo-stats-bar" aria-label="Repository statistics">
+          <span>
+            Indexed papers: <strong>{stats.total_papers}</strong>
+          </span>
+          <span>
+            Indexed words: <strong>{stats.total_tokens_indexed.toLocaleString()}</strong>
+          </span>
+          <span>
+            Unique fingerprints: <strong>{stats.unique_fingerprints.toLocaleString()}</strong>
+          </span>
+          <span>
+            Defaults: <strong>k={stats.default_k}, w={stats.default_w}, min {stats.default_min_passage_length} words</strong>
+          </span>
         </div>
       )}
 
-      <div className="grid-2" style={{ marginBottom: 22, alignItems: 'start' }}>
-        {/* Local Reference Upload */}
-        <div className="card">
-          <h2 className="card-title">
-            <Upload size={18} /> Add Local Reference Paper(s)
-          </h2>
+      {feedback && (
+        <div
+          className={`notice ${feedback.type === 'error' ? 'notice-error' : 'notice-success'}`}
+          role="alert"
+        >
+          {feedback.text}
+        </div>
+      )}
+
+      {/* Inline Upload Form */}
+      {activePanel === 'upload' && (
+        <section className="panel" style={{ marginBottom: 18 }}>
+          <div className="section-header">
+            <h2 className="section-heading">Upload reference paper</h2>
+            <button
+              type="button"
+              className="link-btn"
+              style={{ color: 'var(--text-secondary)', fontSize: '0.82rem' }}
+              onClick={() => setActivePanel(null)}
+            >
+              Cancel
+            </button>
+          </div>
+
           <form onSubmit={handleUpload}>
             <div className="form-group">
               <label className="form-label" htmlFor="ref-files">
-                Select File(s) (.pdf, .docx, .txt)
+                File(s) (.pdf, .docx, .txt)
               </label>
               <input
+                ref={uploadInputRef}
                 id="ref-files"
                 className="input"
                 type="file"
@@ -211,22 +246,22 @@ export default function RepositoryPage({ onCorpusChanged }) {
               />
             </div>
 
-            <div className="grid-2">
+            <div className="form-grid-2">
               <div className="form-group">
                 <label className="form-label" htmlFor="ref-title">
-                  Title (optional; uses PDF metadata or filename)
+                  Title (optional)
                 </label>
                 <input
                   id="ref-title"
                   className="input"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
-                  placeholder="Paper title"
+                  placeholder="Uses document metadata or filename if left blank"
                 />
               </div>
               <div className="form-group">
                 <label className="form-label" htmlFor="ref-authors">
-                  Authors (comma-separated)
+                  Authors (comma-separated, optional)
                 </label>
                 <input
                   id="ref-authors"
@@ -238,7 +273,7 @@ export default function RepositoryPage({ onCorpusChanged }) {
               </div>
             </div>
 
-            <div className="grid-3">
+            <div className="form-grid-3">
               <div className="form-group">
                 <label className="form-label" htmlFor="ref-year">
                   Year
@@ -268,7 +303,7 @@ export default function RepositoryPage({ onCorpusChanged }) {
               </div>
               <div className="form-group">
                 <label className="form-label" htmlFor="ref-source-type">
-                  Document Classification
+                  Classification
                 </label>
                 <select
                   id="ref-source-type"
@@ -276,13 +311,13 @@ export default function RepositoryPage({ onCorpusChanged }) {
                   value={sourceType}
                   onChange={(e) => setSourceType(e.target.value)}
                 >
-                  <option value="uploaded_reference">Uploaded Reference</option>
-                  <option value="synthetic_demo">Synthetic Demo Fixture</option>
+                  <option value="uploaded_reference">Uploaded reference</option>
+                  <option value="synthetic_demo">Demo fixture</option>
                 </select>
               </div>
             </div>
 
-            <div className="grid-2">
+            <div className="form-grid-2">
               <div className="form-group">
                 <label className="form-label" htmlFor="ref-url">
                   Source URL (optional)
@@ -310,169 +345,163 @@ export default function RepositoryPage({ onCorpusChanged }) {
             </div>
 
             <button type="submit" className="btn btn-primary" disabled={uploading}>
-              {uploading ? (
-                <>
-                  <span className="spinner" /> Extracting & Indexing…
-                </>
-              ) : (
-                <>
-                  <Upload size={16} /> Upload & Index Paper(s)
-                </>
-              )}
+              {uploading ? 'Indexing…' : 'Upload and index'}
             </button>
           </form>
-        </div>
+        </section>
+      )}
 
-        {/* Open-Access arXiv Import */}
-        <div className="card">
-          <h2 className="card-title">
-            <DownloadCloud size={18} /> Import Open-Access Paper (arXiv)
-          </h2>
-          <p style={{ fontSize: '0.88rem', color: 'var(--ink-secondary)', marginTop: 0 }}>
-            Imports verified bibliographic metadata and downloads the <strong>full-text PDF</strong>{' '}
-            directly from <code>arxiv.org</code> (abstract-only fallback is disabled). External URLs
-            are strictly restricted to <code>arxiv.org</code> for SSRF protection.
+      {/* Inline arXiv Import Form */}
+      {activePanel === 'import' && (
+        <section className="panel" style={{ marginBottom: 18 }}>
+          <div className="section-header">
+            <h2 className="section-heading">Import open-access paper from arXiv</h2>
+            <button
+              type="button"
+              className="link-btn"
+              style={{ color: 'var(--text-secondary)', fontSize: '0.82rem' }}
+              onClick={() => setActivePanel(null)}
+            >
+              Cancel
+            </button>
+          </div>
+          <p style={{ fontSize: '0.86rem', color: 'var(--text-secondary)', marginTop: 0 }}>
+            Downloads full-text PDF and bibliographic metadata directly from{' '}
+            <code>arxiv.org</code>.
           </p>
-          <form onSubmit={handleImport}>
-            <div className="form-group">
-              <label className="form-label" htmlFor="arxiv-id">
-                arXiv Identifier or URL
-              </label>
-              <input
-                id="arxiv-id"
-                className="input"
-                value={arxivInput}
-                onChange={(e) => setArxivInput(e.target.value)}
-                placeholder="e.g., 1706.03762 or https://arxiv.org/abs/1706.03762"
-              />
-            </div>
+          <form onSubmit={handleImport} style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <input
+              id="arxiv-id"
+              aria-label="arXiv identifier or URL"
+              className="input"
+              style={{ flex: '1 1 320px' }}
+              value={arxivInput}
+              onChange={(e) => setArxivInput(e.target.value)}
+              placeholder="e.g., 1706.03762 or https://arxiv.org/abs/1706.03762"
+            />
             <button type="submit" className="btn btn-primary" disabled={importing}>
-              {importing ? (
-                <>
-                  <span className="spinner" /> Downloading Full-Text PDF & Indexing…
-                </>
-              ) : (
-                <>
-                  <DownloadCloud size={16} /> Import Full-Text arXiv Paper
-                </>
-              )}
+              {importing ? 'Importing…' : 'Import paper'}
             </button>
           </form>
-        </div>
+        </section>
+      )}
+
+      {/* Search Bar */}
+      <div className="repo-toolbar">
+        <form onSubmit={handleSearchSubmit} className="search-form">
+          <input
+            aria-label="Search indexed papers"
+            className="input"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search title, author, year, or DOI…"
+          />
+          <button type="submit" className="btn btn-secondary">
+            Search
+          </button>
+          {search && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={handleClearSearch}
+            >
+              Clear
+            </button>
+          )}
+        </form>
+        <span style={{ fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+          Showing {papers.length} {papers.length === 1 ? 'paper' : 'papers'}
+        </span>
       </div>
 
-      {/* Indexed Papers Table */}
-      <div className="card">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: 12,
-            marginBottom: 16,
-          }}
-        >
-          <h2 className="card-title" style={{ margin: 0 }}>
-            <Database size={18} /> Indexed Reference Papers ({papers.length})
-          </h2>
-          <form
-            onSubmit={handleSearchSubmit}
-            style={{ display: 'flex', gap: 8, width: 'min(380px, 100%)' }}
-          >
-            <input
-              className="input"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search title, author, year, DOI…"
-            />
-            <button type="submit" className="btn btn-secondary">
-              <Search size={15} /> Search
-            </button>
-          </form>
+      {/* Compact Research Paper Table */}
+      {loadingList ? (
+        <div className="panel-tight">
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>Loading papers…</p>
         </div>
-
-        {loadingList ? (
-          <p style={{ color: 'var(--ink-secondary)' }}>Loading indexed papers…</p>
-        ) : papers.length === 0 ? (
-          <p style={{ color: 'var(--ink-secondary)' }}>
+      ) : papers.length === 0 ? (
+        <div className="panel-tight">
+          <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
             No matching papers found in the repository.
           </p>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Paper Title & Source</th>
-                  <th>Authors</th>
-                  <th>Year</th>
-                  <th>Type</th>
-                  <th>Index Stats</th>
-                  <th>Status</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {papers.map((p) => (
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Title</th>
+                <th>Authors</th>
+                <th className="col-num">Year</th>
+                <th className="col-num">Words</th>
+                <th>Source</th>
+                <th className="col-action" />
+              </tr>
+            </thead>
+            <tbody>
+              {papers.map((p) => {
+                const authorList = p.authors || [];
+                const authorSummary =
+                  authorList.length === 0
+                    ? '—'
+                    : authorList.length <= 3
+                    ? authorList.join(', ')
+                    : `${authorList.slice(0, 3).join(', ')} et al.`;
+
+                return (
                   <tr key={p.id}>
-                    <td style={{ maxWidth: 360 }}>
-                      <div style={{ fontWeight: 600 }}>{p.title}</div>
-                      <div
-                        style={{
-                          fontSize: '0.78rem',
-                          color: 'var(--ink-muted)',
-                          marginTop: 2,
-                          display: 'flex',
-                          flexWrap: 'wrap',
-                          gap: 8,
-                        }}
-                      >
-                        {p.doi && <span className="mono">DOI: {p.doi}</span>}
-                        {p.source_url && (
-                          <a href={p.source_url} target="_blank" rel="noopener noreferrer">
-                            Source Link <ExternalLink size={11} />
-                          </a>
-                        )}
-                        {p.license && <span>{p.license}</span>}
+                    <td style={{ maxWidth: 380 }}>
+                      <div style={{ fontWeight: 500, lineHeight: 1.35 }}>{p.title}</div>
+                      {p.doi && (
+                        <div
+                          className="mono"
+                          style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: 2 }}
+                        >
+                          DOI: {p.doi}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ maxWidth: 220, fontSize: '0.84rem', color: 'var(--text-secondary)' }}>
+                      {authorSummary}
+                    </td>
+                    <td className="col-num" style={{ color: 'var(--text-secondary)' }}>
+                      {p.year || '—'}
+                    </td>
+                    <td className="col-num">
+                      <div>{(p.token_count ?? 0).toLocaleString()}</div>
+                      <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)' }}>
+                        {p.page_count} {p.page_count === 1 ? 'p' : 'pp'} ·{' '}
+                        {(p.file_format || '').toUpperCase()}
                       </div>
                     </td>
-                    <td style={{ maxWidth: 220, fontSize: '0.84rem' }}>
-                      {(p.authors || []).slice(0, 4).join(', ')}
-                      {(p.authors || []).length > 4 ? ` +${p.authors.length - 4} more` : ''}
+                    <td style={{ fontSize: '0.84rem', whiteSpace: 'nowrap' }}>
+                      {p.source_url ? (
+                        <a href={p.source_url} target="_blank" rel="noopener noreferrer">
+                          {formatSourceTypeLabel(p.source_type)}
+                        </a>
+                      ) : (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {formatSourceTypeLabel(p.source_type)}
+                        </span>
+                      )}
                     </td>
-                    <td>{p.year || '—'}</td>
-                    <td>
-                      <span className={getSourceTypeBadgeClass(p.source_type)}>
-                        {formatSourceTypeLabel(p.source_type)}
-                      </span>
-                    </td>
-                    <td style={{ fontSize: '0.8rem', color: 'var(--ink-secondary)' }}>
-                      <div>{p.page_count} pg · {p.file_format.toUpperCase()}</div>
-                      <div>{p.token_count.toLocaleString()} tokens</div>
-                      <div>{p.fingerprint_count.toLocaleString()} fingerprints</div>
-                    </td>
-                    <td>
-                      <span className="badge badge-indexed">
-                        {p.indexed ? 'Indexed' : 'Pending'}
-                      </span>
-                    </td>
-                    <td>
+                    <td className="col-action">
                       <button
                         type="button"
-                        className="btn btn-danger btn-sm"
+                        className="btn-danger-text"
                         onClick={() => handleDelete(p)}
-                        title="Delete reference paper and index entries"
+                        title="Remove paper from repository"
                       >
-                        <Trash2 size={14} /> Remove
+                        Remove
                       </button>
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }

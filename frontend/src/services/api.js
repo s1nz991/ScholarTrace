@@ -77,12 +77,3 @@ export async function fetchReport(reportId) {
 export function getExportReportUrl(reportId) {
   return `${API_BASE}/reports/${encodeURIComponent(reportId)}/export`;
 }
-
-export async function traceAlgorithms(payload) {
-  const resp = await fetch(`${API_BASE}/algorithms/trace`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return handleResponse(resp);
-}
