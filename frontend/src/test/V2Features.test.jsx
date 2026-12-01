@@ -1,0 +1,403 @@
+import React from 'react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import ReportPage from '../pages/ReportPage';
+import HistoryPage from '../pages/HistoryPage';
+import RepositoryPage from '../pages/RepositoryPage';
+import DashboardPage from '../pages/DashboardPage';
+
+const V2_REPORT = {
+  report_id: 'rep_v2_demo',
+  created_at: '2026-12-01T10:00:00Z',
+  submission_title: 'Attention Efficiency Analysis',
+  submission_format: 'txt',
+  analysis_mode: 'online_assisted',
+  page_count: 1,
+  disclaimer: 'Similarity is not definitive evidence of plagiarism.',
+  highlighting_note: 'Highlights map to extracted text.',
+  summary: {
+    overall_similarity_percent: 45.0,
+    exact_similarity_percent: 35.0,
+    additional_approx_similarity_percent: 10.0,
+    matching_sources_count: 2,
+    exact_passage_count: 2,
+    modified_passage_count: 1,
+    total_query_tokens: 100,
+    eligible_query_tokens: 100,
+    excluded_bibliography_tokens: 0,
+    excluded_quote_tokens: 0,
+    unique_exact_matched_tokens: 35,
+    unique_additional_approx_tokens: 10,
+    unique_total_matched_tokens: 45,
+    denominator_note: 'Denominator is 100 eligible words.',
+  },
+  exclusions: {
+    exclude_bibliography: false,
+    exclude_quotes: false,
+    excluded_bibliography_tokens: 0,
+    excluded_quote_tokens: 0,
+  },
+  algorithm_metrics: {
+    k: 5,
+    w: 4,
+    min_passage_length: 8,
+    enable_lcs: true,
+    total_indexed_docs: 16,
+  },
+  coverage: {
+    analysis_mode: 'online_assisted',
+    providers_searched: ['openalex', 'arxiv', 'crossref'],
+    candidates_discovered: 18,
+    unique_candidates: 9,
+    papers_retrieved: 3,
+    papers_newly_indexed: 2,
+    papers_already_indexed: 1,
+    papers_indexed: 3,
+    papers_compared: 16,
+    papers_inaccessible_or_failed: 2,
+    provider_search_incomplete: false,
+    provider_warnings: [],
+    transparency_note:
+      'Similarity results apply strictly to the documents actually compared.',
+  },
+  ranked_sources: [
+    {
+      rank: 1,
+      color_index: 0,
+      doc_id: 'doc_1',
+      title: 'FlashAttention: IO-Aware Exact Attention',
+      authors: ['Tri Dao'],
+      year: 2022,
+      source_type: 'arxiv_open_access',
+      total_matched_tokens: 35,
+      exact_matched_tokens: 35,
+      additional_approx_tokens: 0,
+      total_similarity_percent: 35.0,
+      exact_passage_count: 1,
+      modified_passage_count: 0,
+    },
+    {
+      rank: 2,
+      color_index: 1,
+      doc_id: 'doc_2',
+      title: 'Attention Is All You Need',
+      authors: ['Ashish Vaswani'],
+      year: 2017,
+      source_type: 'arxiv_open_access',
+      total_matched_tokens: 20,
+      exact_matched_tokens: 10,
+      additional_approx_tokens: 10,
+      total_similarity_percent: 20.0,
+      exact_passage_count: 1,
+      modified_passage_count: 1,
+    },
+  ],
+  passages: [
+    {
+      passage_id: 'm_1',
+      doc_id: 'doc_1',
+      match_type: 'exact',
+      source_rank: 1,
+      color_index: 0,
+      paper_title: 'FlashAttention: IO-Aware Exact Attention',
+      authors: ['Tri Dao'],
+      year: 2022,
+      query_char_start: 0,
+      query_char_end: 50,
+      query_page_start: 1,
+      source_page_start: 1,
+      matched_token_count: 35,
+      alignment_ratio: 1.0,
+      query_excerpt: 'Transformers are slow and memory-hungry on long sequences.',
+      source_excerpt: 'Transformers are slow and memory-hungry on long sequences.',
+    },
+  ],
+  submitted_text:
+    'Transformers are slow and memory-hungry on long sequences. Original commentary follows here.',
+  page_spans: [{ page: 1, char_start: 0, char_end: 92 }],
+  highlight_segments: [
+    {
+      start: 0,
+      end: 58,
+      text: 'Transformers are slow and memory-hungry on long sequences.',
+      passage_ids: ['m_1'],
+      primary_passage_id: 'm_1',
+      primary_match_type: 'exact',
+      primary_color_index: 0,
+      source_count: 1,
+    },
+    {
+      start: 58,
+      end: 92,
+      text: ' Original commentary follows here.',
+      passage_ids: [],
+      primary_passage_id: null,
+      primary_match_type: null,
+      primary_color_index: null,
+      source_count: 0,
+    },
+  ],
+  analytics: {
+    similarity_distribution: {
+      exact_tokens: 35,
+      modified_tokens: 10,
+      unmatched_tokens: 55,
+      eligible_tokens: 100,
+      exact_percent: 35.0,
+      modified_percent: 10.0,
+      unmatched_percent: 55.0,
+      total_percent: 100.0,
+      unmatched_note:
+        'Unmatched content showed no qualifying lexical match against the compared papers; it does not prove originality.',
+    },
+    source_contributions: {
+      sources: [
+        {
+          rank: 1,
+          color_index: 0,
+          doc_id: 'doc_1',
+          title: 'FlashAttention: IO-Aware Exact Attention',
+          matched_words: 35,
+          similarity_percent: 35.0,
+          unique_to_source_words: 25,
+          shared_with_other_sources_words: 10,
+        },
+        {
+          rank: 2,
+          color_index: 1,
+          doc_id: 'doc_2',
+          title: 'Attention Is All You Need',
+          matched_words: 20,
+          similarity_percent: 20.0,
+          unique_to_source_words: 10,
+          shared_with_other_sources_words: 10,
+        },
+      ],
+      sum_of_source_percentages: 55.0,
+      overall_deduplicated_percent: 45.0,
+      overlapping_words: 10,
+      has_overlap: true,
+      overlap_note:
+        'Multiple sources match overlapping passages. Individual source percentages are NOT additive.',
+    },
+    heatmap_segments: [
+      {
+        segment_index: 1,
+        label: '0%–50%',
+        char_start: 0,
+        char_end: 58,
+        page_start: 1,
+        eligible_words: 50,
+        matched_words: 45,
+        similarity_percent: 90.0,
+        primary_passage_id: 'm_1',
+        preview: 'Transformers are slow...',
+      },
+      {
+        segment_index: 2,
+        label: '50%–100%',
+        char_start: 58,
+        char_end: 92,
+        page_start: 1,
+        eligible_words: 50,
+        matched_words: 0,
+        similarity_percent: 0.0,
+        primary_passage_id: null,
+        preview: 'Original commentary...',
+      },
+    ],
+    paragraphs: [
+      {
+        paragraph_number: 1,
+        char_start: 0,
+        char_end: 58,
+        page_start: 1,
+        eligible_words: 50,
+        matched_words: 45,
+        similarity_percent: 90.0,
+        primary_passage_id: 'm_1',
+        preview: 'Transformers are slow...',
+      },
+      {
+        paragraph_number: 2,
+        char_start: 58,
+        char_end: 92,
+        page_start: 1,
+        eligible_words: 50,
+        matched_words: 0,
+        similarity_percent: 0.0,
+        primary_passage_id: null,
+        preview: 'Original commentary...',
+      },
+    ],
+    document_analytics: {
+      total_word_count: 100,
+      eligible_word_count: 100,
+      character_count: 640,
+      character_count_no_spaces: 540,
+      sentence_count: 5,
+      paragraph_count: 2,
+      unique_word_count: 72,
+      average_sentence_length: 20.0,
+      vocabulary_diversity: 0.72,
+      vocabulary_diversity_percent: 72.0,
+      distinct_matching_sources: 2,
+      most_frequent_words: [{ word: 'attention', count: 8, percent: 8.0 }],
+      top_keywords: [{ word: 'attention', count: 8, percent: 14.0 }],
+      longest_verified_passage: {
+        passage_id: 'm_1',
+        match_type: 'exact',
+        matched_words: 35,
+        doc_id: 'doc_1',
+        paper_title: 'FlashAttention: IO-Aware Exact Attention',
+        query_page_start: 1,
+        query_excerpt: 'Transformers are slow and memory-hungry on long sequences.',
+      },
+    },
+  },
+};
+
+describe('ScholarTrace V2 Features', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders ReportPage Detailed report & Analytics tabs, coverage panel, overlap notice, and heatmap navigation', () => {
+    render(<ReportPage report={V2_REPORT} />);
+
+    // Coverage transparency panel renders for online-assisted report
+    expect(screen.getByTestId('coverage-panel')).toBeInTheDocument();
+    expect(screen.getByText(/openalex, arxiv, crossref/i)).toBeInTheDocument();
+
+    // Switch to Analytics tab
+    fireEvent.click(screen.getByRole('tab', { name: 'Analytics' }));
+    expect(screen.getByTestId('report-analytics-view')).toBeInTheDocument();
+    expect(screen.getByTestId('dist-exact-pct')).toHaveTextContent('35.00%');
+    expect(screen.getByTestId('dist-modified-pct')).toHaveTextContent('10.00%');
+    expect(screen.getByTestId('dist-unmatched-pct')).toHaveTextContent('55.00%');
+    expect(screen.getByText(/does not prove originality/i)).toBeInTheDocument();
+
+    // Overlap accounting notice visible
+    expect(screen.getByTestId('source-overlap-notice')).toHaveTextContent('NOT additive');
+    expect(screen.getByTestId('paragraph-analysis-table')).toBeInTheDocument();
+    expect(screen.getByTestId('document-content-kpis')).toBeInTheDocument();
+
+    // Clicking a heatmap segment navigates back to Detailed report and selects the matching passage
+    fireEvent.click(screen.getByTestId('heatmap-segment-1'));
+    expect(screen.getByTestId('highlighted-document')).toBeInTheDocument();
+    expect(screen.getByTestId('passage-inspector')).toBeInTheDocument();
+  });
+
+  it('handles HistoryPage empty history and single-report edge cases gracefully', () => {
+    global.fetch = vi.fn(async () => ({ ok: false, status: 500, json: async () => ({}) }));
+
+    const { rerender } = render(
+      <HistoryPage reports={[]} onOpenReport={vi.fn()} onNavigate={vi.fn()} />
+    );
+    expect(screen.getByTestId('empty-history-state')).toBeInTheDocument();
+
+    rerender(
+      <HistoryPage
+        reports={[
+          {
+            id: 'rep_single',
+            submission_title: 'Single Submission',
+            submission_format: 'txt',
+            overall_similarity: 18.5,
+            exact_similarity: 18.5,
+            additional_approx_similarity: 0,
+            source_count: 1,
+            created_at: '2026-12-01T10:00:00Z',
+          },
+        ]}
+        onOpenReport={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+    expect(screen.getByTestId('history-analytics-kpis')).toBeInTheDocument();
+    expect(screen.getByText(/Single saved report recorded/i)).toBeInTheDocument();
+  });
+
+  it('renders RepositoryPage Indexed papers and Discover papers tabs with search and status badges', async () => {
+    global.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/api/references')) {
+        return { ok: true, json: async () => ({ total: 0, papers: [] }) };
+      }
+      if (String(url).includes('/api/discover/providers')) {
+        return { ok: true, json: async () => ({ providers: [], defaults: {} }) };
+      }
+      if (String(url).includes('/api/discover/search')) {
+        return {
+          ok: true,
+          json: async () => ({
+            page: 1,
+            per_page: 10,
+            discovered_count: 1,
+            total_raw_candidates: 2,
+            estimated_catalog_total: 100,
+            providers_searched: ['openalex', 'arxiv'],
+            incomplete: false,
+            warnings: [],
+            papers: [
+              {
+                title: 'FlashAttention: Fast and Memory-Efficient Exact Attention',
+                authors: ['Tri Dao', 'Daniel Y. Fu'],
+                year: 2022,
+                doi: '10.48550/arxiv.2205.14135',
+                venue: 'NeurIPS',
+                provider: 'openalex',
+                open_access: true,
+                full_text_available: true,
+                indexing_status: 'full_text_available',
+                landing_url: 'https://arxiv.org/abs/2205.14135',
+                pdf_url: 'https://arxiv.org/pdf/2205.14135.pdf',
+              },
+            ],
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
+    render(<RepositoryPage stats={{ total_papers: 15, total_tokens_indexed: 123889, unique_fingerprints: 46439, default_k: 5, default_w: 4, default_min_passage_length: 8 }} />);
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Discover papers' }));
+    expect(screen.getByTestId('discover-papers-section')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Search global academic catalogs'), {
+      target: { value: 'FlashAttention' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Search catalogs' }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('FlashAttention: Fast and Memory-Efficient Exact Attention')
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByText('Full text available')).toBeInTheDocument();
+  });
+
+  it('enforces explicit external search consent in Online-assisted mode on DashboardPage', async () => {
+    render(
+      <DashboardPage
+        stats={{ total_papers: 15 }}
+        recentReports={[]}
+        onReportReady={vi.fn()}
+        onOpenReport={vi.fn()}
+        onNavigate={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('radio', { name: /Online-assisted analysis/i }));
+    expect(screen.getByTestId('online-consent-box')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Document text'), {
+      target: { value: 'FlashAttention uses tiling to reduce GPU HBM memory reads and writes.' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Run online-assisted check' }));
+
+    expect(
+      await screen.findByText(/Please confirm consent before sending extracted keywords/i)
+    ).toBeInTheDocument();
+  });
+});

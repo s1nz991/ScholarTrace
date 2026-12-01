@@ -1,10 +1,15 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "st_academic_search.h"
+#include "st_analytics.h"
 #include "st_doc_parser.h"
+#include "st_fulltext_retriever.h"
+#include "st_http_client.h"
 #include "st_intervals.h"
 #include "st_inverted_index.h"
 #include "st_lcs.h"
 #include "st_merge_sort.h"
+#include "st_online_analysis.h"
 #include "st_passage_matcher.h"
 #include "st_report.h"
 #include "st_repository.h"
@@ -13,6 +18,7 @@
 #include "st_tokenizer.h"
 #include "st_winnowing.h"
 #include "miniz.h"
+#include "sqlite3.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -702,6 +708,551 @@ static int test_19_docx_ssrf_security_exclusions_and_mergesort(void) {
     return 0;
 }
 
+/* Test 20: Analytics calculation accuracy — empty, 0%, 100%, distribution = 100%, hydration */
+static int test_20_analytics_accuracy_and_distribution(void) {
+    char db_path[] = "/tmp/st_test_m1_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+
+    char err[256] = {0};
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_m1", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+
+    const char *ref_text =
+        "Polynomial rolling hash algorithms compute sliding window signatures over normalized "
+        "academic text tokens in constant amortized time per step. Winnowing selects the rightmost "
+        "minimum fingerprint across each window using a monotonic deque.";
+    StParsedDoc p_ref;
+    ASSERT_TRUE(st_parse_plain_text(ref_text, strlen(ref_text), &p_ref, err, sizeof(err)) == 0, "parse ref");
+    char pid[64] = {0};
+    ASSERT_TRUE(st_repo_add_paper(repo, &p_ref, "Rolling Hash Foundations", "A. Researcher", 1, 2024,
+                                  "10.1000/rh.2024", NULL, NULL, "uploaded_reference", "ref.txt", NULL, NULL,
+                                  pid, sizeof(pid), err, sizeof(err)) == 0, "add ref");
+    st_parsed_doc_free(&p_ref);
+
+    /* Case A: 100% similarity */
+    StTokenizedDoc q100;
+    st_tokenize_text(ref_text, "q100", false, false, &q100);
+    StSimilarityResult r100;
+    ASSERT_TRUE(st_analyze_document(&q100, st_repo_get_index(repo), st_repo_doc_lookup_cb, repo, NULL, &r100) == 0, "analyze 100%");
+    cJSON *rep100 = st_create_and_save_report(repo, "Exact Copy Test", "txt", &q100, &r100);
+    ASSERT_TRUE(rep100 != NULL, "rep100 created");
+    const cJSON *a100 = cJSON_GetObjectItemCaseSensitive(rep100, "analytics");
+    const cJSON *d100 = cJSON_GetObjectItemCaseSensitive(a100, "similarity_distribution");
+    const cJSON *doc100 = cJSON_GetObjectItemCaseSensitive(a100, "document_analytics");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d100, "exact_percent")->valuedouble - 100.0) < 0.01, "100% exact");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d100, "modified_percent")->valuedouble - 0.0) < 0.01, "0% mod");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d100, "unmatched_percent")->valuedouble - 0.0) < 0.01, "0% unmatched");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d100, "total_percent")->valuedouble - 100.0) < 0.01, "sum == 100%");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(doc100, "sentence_count")->valueint == 2, "2 sentences");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(doc100, "paragraph_count")->valueint == 1, "1 paragraph");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(doc100, "unique_word_count")->valueint > 20, "unique words counted");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(doc100, "longest_verified_passage")->type == cJSON_Object, "longest passage present");
+
+    /* Verify legacy hydration produces matching analytics when analytics field is stripped */
+    cJSON *legacy = cJSON_Duplicate(rep100, true);
+    cJSON_DeleteItemFromObjectCaseSensitive(legacy, "analytics");
+    cJSON *hydrated = st_build_analytics_from_saved_report(legacy);
+    ASSERT_TRUE(hydrated != NULL, "legacy hydration ok");
+    const cJSON *hd = cJSON_GetObjectItemCaseSensitive(hydrated, "similarity_distribution");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(hd, "exact_percent")->valuedouble - 100.0) < 0.01, "hydrated exact == 100%");
+    cJSON_Delete(hydrated);
+    cJSON_Delete(legacy);
+    cJSON_Delete(rep100);
+    st_similarity_result_free(&r100);
+    st_tokenized_doc_free(&q100);
+
+    /* Case B: 0% similarity */
+    const char *zero_text = "Marine microbiology investigates deep ocean hydrothermal ecosystems and benthic mineral cycling.";
+    StTokenizedDoc q0;
+    st_tokenize_text(zero_text, "q0", false, false, &q0);
+    StSimilarityResult r0;
+    ASSERT_TRUE(st_analyze_document(&q0, st_repo_get_index(repo), st_repo_doc_lookup_cb, repo, NULL, &r0) == 0, "analyze 0%");
+    cJSON *rep0 = st_create_and_save_report(repo, "Zero Sim Test", "txt", &q0, &r0);
+    const cJSON *d0 = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(rep0, "analytics"), "similarity_distribution");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d0, "exact_percent")->valuedouble) < 0.01, "0% exact");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(d0, "unmatched_percent")->valuedouble - 100.0) < 0.01, "100% unmatched");
+    ASSERT_TRUE(strstr(cJSON_GetObjectItemCaseSensitive(d0, "unmatched_note")->valuestring, "does not prove originality") != NULL,
+                "unmatched does not claim originality");
+    cJSON_Delete(rep0);
+    st_similarity_result_free(&r0);
+    st_tokenized_doc_free(&q0);
+
+    /* Case C: Empty document analytics safety */
+    StTokenizedDoc qempty;
+    st_tokenize_text("   \n\t  ", "empty", false, false, &qempty);
+    StSimilarityResult rempty;
+    memset(&rempty, 0, sizeof(rempty));
+    cJSON *aempty = st_build_report_analytics_json(&qempty, &rempty, NULL, NULL);
+    ASSERT_TRUE(aempty != NULL, "empty analytics object returned safely");
+    const cJSON *de = cJSON_GetObjectItemCaseSensitive(aempty, "similarity_distribution");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(de, "eligible_tokens")->valueint == 0, "0 eligible tokens");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(de, "total_percent")->valuedouble == 0.0, "0 total percent on empty");
+    cJSON_Delete(aempty);
+    st_tokenized_doc_free(&qempty);
+
+    st_repo_close(repo);
+    unlink(db_path);
+    return 0;
+}
+
+/* Test 21: Overlapping sources non-additive accounting + exact paragraph boundary percentages */
+static int test_21_overlapping_sources_and_paragraph_boundaries(void) {
+    char db_path[] = "/tmp/st_test_ov_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+
+    char err[256] = {0};
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_ov", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+
+    const char *shared_para =
+        "Convolutional neural networks learn hierarchical spatial feature representations from raw image pixels "
+        "through stacked local receptive fields and pooling operations across multiple layers.";
+
+    char s1_txt[512], s2_txt[512];
+    snprintf(s1_txt, sizeof(s1_txt), "Primary vision survey. %s Alpha conclusion notes.", shared_para);
+    snprintf(s2_txt, sizeof(s2_txt), "Secondary benchmark review. %s Beta commentary follows.", shared_para);
+
+    StParsedDoc p1, p2;
+    st_parse_plain_text(s1_txt, strlen(s1_txt), &p1, err, sizeof(err));
+    st_parse_plain_text(s2_txt, strlen(s2_txt), &p2, err, sizeof(err));
+    char id1[64], id2[64];
+    ASSERT_TRUE(st_repo_add_paper(repo, &p1, "Vision Paper Alpha", "Author A", 1, 2021, NULL, NULL, NULL,
+                                  "uploaded_reference", "a.txt", NULL, NULL, id1, sizeof(id1), err, sizeof(err)) == 0, "add p1");
+    ASSERT_TRUE(st_repo_add_paper(repo, &p2, "Vision Paper Beta", "Author B", 1, 2022, NULL, NULL, NULL,
+                                  "uploaded_reference", "b.txt", NULL, NULL, id2, sizeof(id2), err, sizeof(err)) == 0, "add p2");
+    st_parsed_doc_free(&p1);
+    st_parsed_doc_free(&p2);
+
+    char sub_txt[1024];
+    snprintf(sub_txt, sizeof(sub_txt),
+             "Introduction about renewable grid storage and solid state lithium electrolyte kinetics.\n\n"
+             "%s\n\n"
+             "Concluding remarks regarding agricultural hydrology and seasonal watershed dynamics.",
+             shared_para);
+
+    StTokenizedDoc q;
+    st_tokenize_text(sub_txt, "q_ov", false, false, &q);
+    StSimilarityResult res;
+    ASSERT_TRUE(st_analyze_document(&q, st_repo_get_index(repo), st_repo_doc_lookup_cb, repo, NULL, &res) == 0, "analyze ov");
+    cJSON *rep = st_create_and_save_report(repo, "Overlap & Paragraph Test", "txt", &q, &res);
+    const cJSON *ana = cJSON_GetObjectItemCaseSensitive(rep, "analytics");
+    const cJSON *sc = cJSON_GetObjectItemCaseSensitive(ana, "source_contributions");
+    ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(sc, "has_overlap")), "overlap flag true");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(sc, "overlapping_words")->valueint >= 20, "overlapping words counted");
+    double sum_src = cJSON_GetObjectItemCaseSensitive(sc, "sum_of_source_percentages")->valuedouble;
+    double dedup = cJSON_GetObjectItemCaseSensitive(sc, "overall_deduplicated_percent")->valuedouble;
+    ASSERT_TRUE(sum_src > dedup + 10.0, "sum of source percentages exceeds deduplicated overall");
+
+    const cJSON *paras = cJSON_GetObjectItemCaseSensitive(ana, "paragraphs");
+    ASSERT_TRUE(cJSON_GetArraySize(paras) == 3, "exactly 3 paragraphs detected");
+    double p1_pct = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(paras, 0), "similarity_percent")->valuedouble;
+    double p2_pct = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(paras, 1), "similarity_percent")->valuedouble;
+    double p3_pct = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(paras, 2), "similarity_percent")->valuedouble;
+    ASSERT_TRUE(p1_pct == 0.0, "paragraph 1 == 0%");
+    ASSERT_TRUE(p2_pct == 100.0, "paragraph 2 == 100%");
+    ASSERT_TRUE(p3_pct == 0.0, "paragraph 3 == 0%");
+
+    cJSON_Delete(rep);
+    st_similarity_result_free(&res);
+    st_tokenized_doc_free(&q);
+    st_repo_close(repo);
+    unlink(db_path);
+    return 0;
+}
+
+/* Test 22: Keyword frequency counting (C hash table + Merge Sort) and distinctive query generation */
+static int test_22_keyword_frequency_and_query_generation(void) {
+    const char *txt =
+        "Transformer attention architecture enables parallel sequence modeling. "
+        "Attention mechanisms compute scaled dot product attention across transformer layers. "
+        "In this manuscript, transformer self-attention and quantization accelerate inference latency "
+        "while preserving perplexity across long multilingual benchmarks and retrieval augmented pipelines.";
+    StTokenizedDoc doc;
+    st_tokenize_text(txt, "kw_doc", false, false, &doc);
+
+    StWordFreqEntry *kws = NULL;
+    size_t kw_cnt = 0, unique_kw = 0;
+    ASSERT_TRUE(st_count_word_frequencies(doc.tokens, doc.token_count, true, 3, 10, &kws, &kw_cnt, &unique_kw) == 0, "freq ok");
+    ASSERT_TRUE(kw_cnt >= 5, "extracted top keywords");
+    /* "attention" appears 4 times (including self-attention -> self, attention), "transformer" appears 3 times */
+    ASSERT_TRUE(strcmp(kws[0].word, "attention") == 0 && kws[0].count == 4, "top keyword is attention (count 4)");
+    ASSERT_TRUE(strcmp(kws[1].word, "transformer") == 0 && kws[1].count == 3, "second keyword is transformer (count 3)");
+    for (size_t i = 0; i < kw_cnt; i++) {
+        ASSERT_TRUE(!st_is_stop_word(kws[i].word), "stop words excluded");
+    }
+    st_word_freq_free(kws, kw_cnt);
+
+    char **queries = NULL;
+    size_t qcnt = 0;
+    ASSERT_TRUE(st_generate_search_queries(&doc, 4, &queries, &qcnt) == 0, "query gen ok");
+    ASSERT_TRUE(qcnt >= 2 && qcnt <= 4, "bounded 2..4 queries generated");
+    for (size_t i = 0; i < qcnt; i++) {
+        ASSERT_TRUE(strlen(queries[i]) > 10 && strlen(queries[i]) < 120, "each query is short and bounded (never full doc)");
+    }
+    st_free_search_queries(queries, qcnt);
+    st_tokenized_doc_free(&doc);
+    return 0;
+}
+
+/* Test 23: API response parsing across OpenAlex, Crossref, arXiv, Semantic Scholar, and Unpaywall */
+static int test_23_api_response_parsing_all_providers(void) {
+    /* 1. OpenAlex with abstract_inverted_index & best_oa_location */
+    const char *oa_json =
+        "{\"meta\":{\"count\":42},\"results\":[{"
+        "\"id\":\"https://openalex.org/W4221142207\","
+        "\"display_name\":\"FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness\","
+        "\"doi\":\"https://doi.org/10.48550/arXiv.2205.14135\","
+        "\"publication_year\":2022,"
+        "\"relevance_score\":95.5,"
+        "\"authorships\":[{\"author\":{\"display_name\":\"Tri Dao\"}},{\"author\":{\"display_name\":\"Daniel Y. Fu\"}}],"
+        "\"open_access\":{\"is_oa\":true,\"oa_status\":\"green\",\"oa_url\":\"https://arxiv.org/pdf/2205.14135.pdf\"},"
+        "\"best_oa_location\":{\"pdf_url\":\"https://arxiv.org/pdf/2205.14135.pdf\",\"license\":\"cc-by\"},"
+        "\"primary_location\":{\"source\":{\"display_name\":\"NeurIPS\"},\"landing_page_url\":\"https://arxiv.org/abs/2205.14135\"},"
+        "\"abstract_inverted_index\":{\"Transformers\":[0],\"are\":[1],\"slow\":[2],\"on\":[3],\"long\":[4],\"sequences.\":[5]}"
+        "}]}";
+    StDiscoveredPaper *oa_list = NULL;
+    size_t oa_cnt = 0, oa_est = 0;
+    ASSERT_TRUE(st_parse_openalex_works_json(oa_json, &oa_list, &oa_cnt, &oa_est) == 0 && oa_cnt == 1, "openalex parsed");
+    ASSERT_TRUE(oa_est == 42, "openalex count");
+    ASSERT_TRUE(strcmp(oa_list[0].openalex_id, "W4221142207") == 0, "openalex id extracted");
+    ASSERT_TRUE(strcmp(oa_list[0].doi, "10.48550/arxiv.2205.14135") == 0, "doi normalized");
+    ASSERT_TRUE(oa_list[0].arxiv_id && strcmp(oa_list[0].arxiv_id, "2205.14135") == 0, "arxiv id inferred");
+    ASSERT_TRUE(oa_list[0].abstract_text && strcmp(oa_list[0].abstract_text, "Transformers are slow on long sequences.") == 0,
+                "inverted index abstract reconstructed in order");
+    ASSERT_TRUE(oa_list[0].full_text_available && oa_list[0].open_access, "oa full text detected");
+    st_discovered_paper_free(&oa_list[0]);
+    free(oa_list);
+
+    /* 2. Crossref with JATS abstract */
+    const char *cr_json =
+        "{\"status\":\"ok\",\"message\":{\"total-results\":1,\"items\":[{"
+        "\"DOI\":\"10.1145/3580305\",\"title\":[\"IO-Aware Exact Attention\"],"
+        "\"author\":[{\"given\":\"Tri\",\"family\":\"Dao\"}],"
+        "\"issued\":{\"date-parts\":[[2023]]},"
+        "\"container-title\":[\"Journal of Systems\"],"
+        "\"abstract\":\"<jats:p>Exact <b>attention</b> with tiling.</jats:p>\","
+        "\"URL\":\"https://doi.org/10.1145/3580305\"}]}}";
+    StDiscoveredPaper *cr_list = NULL;
+    size_t cr_cnt = 0, cr_est = 0;
+    ASSERT_TRUE(st_parse_crossref_works_json(cr_json, &cr_list, &cr_cnt, &cr_est) == 0 && cr_cnt == 1, "crossref parsed");
+    ASSERT_TRUE(cr_list[0].year == 2023 && strcmp(cr_list[0].doi, "10.1145/3580305") == 0, "crossref metadata");
+    ASSERT_TRUE(cr_list[0].abstract_text && strcmp(cr_list[0].abstract_text, "Exact attention with tiling.") == 0, "jats stripped");
+    ASSERT_TRUE(strcmp(cr_list[0].indexing_status, "metadata_only") == 0, "non-OA crossref is metadata_only");
+    st_discovered_paper_free(&cr_list[0]);
+    free(cr_list);
+
+    /* 3. arXiv Atom XML */
+    const char *ax_xml =
+        "<feed><opensearch:totalResults>5</opensearch:totalResults><entry>"
+        "<id>http://arxiv.org/abs/2205.14135v2</id>"
+        "<published>2022-05-27T17:59:00Z</published>"
+        "<title>FlashAttention: Fast and Memory-Efficient Exact Attention</title>"
+        "<summary>We propose FlashAttention.</summary>"
+        "<author><name>Tri Dao</name></author>"
+        "</entry></feed>";
+    StDiscoveredPaper *ax_list = NULL;
+    size_t ax_cnt = 0, ax_est = 0;
+    ASSERT_TRUE(st_parse_arxiv_atom_xml(ax_xml, &ax_list, &ax_cnt, &ax_est) == 0 && ax_cnt == 1, "arxiv parsed");
+    ASSERT_TRUE(ax_list[0].arxiv_id && strcmp(ax_list[0].arxiv_id, "2205.14135v2") == 0, "arxiv id");
+    ASSERT_TRUE(ax_list[0].pdf_url && strstr(ax_list[0].pdf_url, "https://arxiv.org/pdf/2205.14135v2.pdf") != NULL, "arxiv pdf url");
+    st_discovered_paper_free(&ax_list[0]);
+    free(ax_list);
+
+    /* 4. Semantic Scholar JSON */
+    const char *s2_json =
+        "{\"total\":1,\"data\":[{\"paperId\":\"abc123\",\"title\":\"Sparse Attention\",\"year\":2021,"
+        "\"venue\":\"ICML\",\"authors\":[{\"name\":\"Jane Doe\"}],"
+        "\"externalIds\":{\"DOI\":\"10.1000/s2.1\",\"ArXiv\":\"2101.12345\"},"
+        "\"openAccessPdf\":{\"url\":\"https://arxiv.org/pdf/2101.12345.pdf\",\"status\":\"GREEN\"}}]}";
+    StDiscoveredPaper *s2_list = NULL;
+    size_t s2_cnt = 0, s2_est = 0;
+    ASSERT_TRUE(st_parse_semantic_scholar_json(s2_json, &s2_list, &s2_cnt, &s2_est) == 0 && s2_cnt == 1, "s2 parsed");
+    ASSERT_TRUE(s2_list[0].open_access && s2_list[0].pdf_url != NULL, "s2 oa pdf");
+    st_discovered_paper_free(&s2_list[0]);
+    free(s2_list);
+
+    /* 5. Unpaywall JSON */
+    const char *up_json =
+        "{\"is_oa\":true,\"oa_status\":\"gold\",\"best_oa_location\":{"
+        "\"url_for_pdf\":\"https://example.org/paper.pdf\",\"license\":\"cc-by\"}}";
+    char up_pdf[256], up_lic[64], up_st[32];
+    ASSERT_TRUE(st_parse_unpaywall_json(up_json, up_pdf, sizeof(up_pdf), up_lic, sizeof(up_lic), up_st, sizeof(up_st)) == 0,
+                "unpaywall parsed");
+    ASSERT_TRUE(strcmp(up_pdf, "https://example.org/paper.pdf") == 0 && strcmp(up_lic, "cc-by") == 0, "unpaywall fields");
+    return 0;
+}
+
+/* Test 24: DOI/ID/title+year candidate deduplication + duplicate local paper import idempotency */
+static int test_24_deduplication_and_duplicate_imports(void) {
+    /* Candidate deduplication across 3 providers representing the SAME paper */
+    StDiscoveredPaper cands[3];
+    memset(cands, 0, sizeof(cands));
+
+    cands[0].title = st_strdup("FlashAttention: Fast and Memory-Efficient Exact Attention");
+    cands[0].doi = st_strdup("10.48550/arxiv.2205.14135");
+    cands[0].provider = st_strdup("crossref");
+    cands[0].has_year = 1; cands[0].year = 2022;
+    cands[0].indexing_status = st_strdup("metadata_only");
+
+    /* Same DOI (different case) from OpenAlex with OA PDF */
+    cands[1].title = st_strdup("FlashAttention: Fast and Memory-Efficient Exact Attention");
+    cands[1].doi = st_strdup("https://doi.org/10.48550/arXiv.2205.14135");
+    cands[1].openalex_id = st_strdup("W4221142207");
+    cands[1].pdf_url = st_strdup("https://arxiv.org/pdf/2205.14135.pdf");
+    cands[1].open_access = true;
+    cands[1].full_text_available = true;
+    cands[1].provider = st_strdup("openalex");
+    cands[1].has_year = 1; cands[1].year = 2022;
+    cands[1].indexing_status = st_strdup("full_text_available");
+
+    /* Same title+year from arXiv without DOI */
+    cands[2].title = st_strdup("FlashAttention: Fast and Memory-Efficient Exact Attention!");
+    cands[2].arxiv_id = st_strdup("2205.14135v2");
+    cands[2].abstract_text = st_strdup("IO-aware exact attention algorithm.");
+    cands[2].provider = st_strdup("arxiv");
+    cands[2].has_year = 1; cands[2].year = 2022;
+    cands[2].indexing_status = st_strdup("full_text_available");
+
+    size_t uniq = st_deduplicate_candidates(cands, 3);
+    ASSERT_TRUE(uniq == 1, "3 duplicates across providers merged into 1");
+    ASSERT_TRUE(cands[0].openalex_id && cands[0].arxiv_id && cands[0].pdf_url && cands[0].abstract_text,
+                "metadata merged cleanly across providers");
+    st_discovered_paper_free(&cands[0]);
+
+    /* Local repository duplicate import deduplication (DOI + content checksum) */
+    char db_path[] = "/tmp/st_test_dup_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+
+    char err[256] = {0};
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_dup", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+
+    const char *body = "Gradient checkpointing reduces peak activation memory during neural network backpropagation.";
+    StParsedDoc p1, p2;
+    st_parse_plain_text(body, strlen(body), &p1, err, sizeof(err));
+    st_parse_plain_text(body, strlen(body), &p2, err, sizeof(err));
+
+    StPaperAddParams ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.title = "Checkpointing Paper";
+    ap.doi = "https://doi.org/10.1234/CHK.2024";
+    ap.provider = "openalex";
+    ap.open_access = true;
+    ap.indexing_status = "indexed";
+
+    bool was_dup1 = false, was_dup2 = false;
+    char id1[64] = {0}, id2[64] = {0};
+    ASSERT_TRUE(st_repo_add_paper_v2(repo, &p1, &ap, &was_dup1, id1, sizeof(id1), err, sizeof(err)) == 0, "first add ok");
+    ASSERT_TRUE(!was_dup1, "first add not duplicate");
+
+    /* Re-import same content with different DOI (caught by SHA-256 content_checksum!) */
+    ap.doi = NULL;
+    ASSERT_TRUE(st_repo_add_paper_v2(repo, &p2, &ap, &was_dup2, id2, sizeof(id2), err, sizeof(err)) == 0, "second add deduplicated");
+    ASSERT_TRUE(was_dup2 && strcmp(id1, id2) == 0, "duplicate import returns existing id without duplicating");
+
+    StRepoStats st;
+    st_repo_get_stats(repo, &st);
+    ASSERT_TRUE(st.total_papers == 1, "still exactly 1 paper in repo");
+
+    st_parsed_doc_free(&p1);
+    st_parsed_doc_free(&p2);
+    st_repo_close(repo);
+    unlink(db_path);
+    return 0;
+}
+
+/* Test 25: SSRF URL validation, MIME/magic-byte paywall rejection, unavailable full text */
+static int test_25_security_ssrf_mime_and_unavailable_fulltext(void) {
+    char err[256] = {0};
+    /* SSRF & injection blocks (no DNS needed for syntax/IP blocks) */
+    ASSERT_TRUE(st_validate_external_url("https://api.openalex.org/works?search=test", false, err, sizeof(err)) == 0, "valid https");
+    ASSERT_TRUE(st_validate_external_url("http://api.openalex.org/works", false, err, sizeof(err)) != 0, "reject http");
+    ASSERT_TRUE(st_validate_external_url("file:///etc/passwd", false, err, sizeof(err)) != 0, "reject file");
+    ASSERT_TRUE(st_validate_external_url("https://localhost/admin", false, err, sizeof(err)) != 0, "reject localhost");
+    ASSERT_TRUE(st_validate_external_url("https://127.0.0.1/secret", false, err, sizeof(err)) != 0, "reject loopback v4");
+    ASSERT_TRUE(st_validate_external_url("https://169.254.169.254/latest/meta-data", false, err, sizeof(err)) != 0, "reject metadata IP");
+    ASSERT_TRUE(st_validate_external_url("https://10.0.0.5/internal", false, err, sizeof(err)) != 0, "reject RFC1918 10/8");
+    ASSERT_TRUE(st_validate_external_url("https://192.168.1.1/router", false, err, sizeof(err)) != 0, "reject RFC1918 192.168");
+    ASSERT_TRUE(st_validate_external_url("https://[::1]/secret", false, err, sizeof(err)) != 0, "reject IPv6 ::1");
+    ASSERT_TRUE(st_validate_external_url("https://user:pass@arxiv.org/pdf/1706.03762.pdf", false, err, sizeof(err)) != 0, "reject userinfo");
+    ASSERT_TRUE(st_validate_external_url("https://arxiv.org:8443/pdf/1706.03762.pdf", false, err, sizeof(err)) != 0, "reject non-443 port");
+    ASSERT_TRUE(st_validate_external_url("https://arxiv.org/pdf/1706.03762.pdf; rm -rf /", false, err, sizeof(err)) != 0, "reject spaces/injection");
+
+    /* MIME & magic-byte validation (reject HTML paywalls, accept %PDF-) */
+    const unsigned char pdf_hdr[] = "%PDF-1.7\n1 0 obj << >> endobj";
+    const unsigned char html_paywall[] = "<!DOCTYPE html><html><body>Please sign in to access this article.</body></html>";
+    ASSERT_TRUE(strcmp(st_detect_valid_fulltext_format(pdf_hdr, sizeof(pdf_hdr) - 1, "application/pdf"), "pdf") == 0, "accept valid PDF");
+    ASSERT_TRUE(st_detect_valid_fulltext_format(html_paywall, sizeof(html_paywall) - 1, "text/html") == NULL, "reject HTML paywall");
+    ASSERT_TRUE(st_detect_valid_fulltext_format(html_paywall, sizeof(html_paywall) - 1, "application/pdf") == NULL, "reject mislabeled HTML");
+
+    /* Unavailable full text returns full_text_unavailable and does NOT index abstract */
+    char db_path[] = "/tmp/st_test_unavail_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_unavail", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+
+    StDiscoveredPaper closed;
+    memset(&closed, 0, sizeof(closed));
+    closed.title = st_strdup("Closed Paywalled Monograph");
+    closed.abstract_text = st_strdup("Long abstract that must NEVER be indexed as full-text plagiarism evidence.");
+    closed.open_access = false;
+    closed.full_text_available = false;
+
+    StRetrieveOutcome ro;
+    ASSERT_TRUE(st_retrieve_and_index_paper(repo, &closed, 5, NULL, &ro) != 0, "closed paper fails retrieval");
+    ASSERT_TRUE(ro.full_text_unavailable && strcmp(ro.indexing_status, "full_text_unavailable") == 0, "status == full_text_unavailable");
+    StRepoStats st;
+    st_repo_get_stats(repo, &st);
+    ASSERT_TRUE(st.total_papers == 0, "abstract NOT indexed into local repo");
+
+    st_discovered_paper_free(&closed);
+    st_repo_close(repo);
+    unlink(db_path);
+    return 0;
+}
+
+/* Test 26: V1 -> V2 SQLite migration preservation + History Analytics (empty, single, multi) */
+static int test_26_database_v1_to_v2_migration_and_history_analytics(void) {
+    char db_path[] = "/tmp/st_test_mig_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+
+    /* Create an authentic V1 schema DB manually (NO V2 columns!) */
+    sqlite3 *raw = NULL;
+    ASSERT_TRUE(sqlite3_open(db_path, &raw) == SQLITE_OK, "open raw v1 db");
+    const char *v1_sql =
+        "CREATE TABLE papers ("
+        "  id TEXT PRIMARY KEY, title TEXT NOT NULL, authors_json TEXT NOT NULL, year INTEGER,"
+        "  doi TEXT, source_url TEXT, license TEXT, source_type TEXT NOT NULL DEFAULT 'uploaded_reference',"
+        "  file_format TEXT NOT NULL, original_filename TEXT, stored_file_path TEXT,"
+        "  page_count INTEGER NOT NULL DEFAULT 1, token_count INTEGER NOT NULL DEFAULT 0,"
+        "  fingerprint_count INTEGER NOT NULL DEFAULT 0, full_text TEXT NOT NULL,"
+        "  page_spans_json TEXT NOT NULL, indexed INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);"
+        "CREATE TABLE fingerprints (fingerprint_hash INTEGER NOT NULL, doc_id TEXT NOT NULL, token_position INTEGER NOT NULL);"
+        "CREATE TABLE reports (id TEXT PRIMARY KEY, submission_title TEXT NOT NULL, submission_format TEXT NOT NULL,"
+        "  overall_similarity REAL NOT NULL, exact_similarity REAL NOT NULL, additional_approx_similarity REAL NOT NULL,"
+        "  source_count INTEGER NOT NULL, created_at TEXT NOT NULL, report_json TEXT NOT NULL);"
+        "INSERT INTO papers VALUES ('paper_v1', 'Legacy arXiv Paper', '[\"A. Author\"]', 2019, NULL,"
+        "  'https://arxiv.org/abs/1901.00001', 'arXiv', 'arxiv_open_access', 'pdf', 'a.pdf', NULL, 1, 12, 0,"
+        "  'Distributed consensus protocols ensure fault tolerant replication across asynchronous cluster nodes.',"
+        "  '[[1,0,94]]', 1, '2025-01-01T00:00:00Z');";
+    ASSERT_TRUE(sqlite3_exec(raw, v1_sql, NULL, NULL, NULL) == SQLITE_OK, "seed v1 db");
+    sqlite3_close(raw);
+
+    /* Open with V2 engine — must auto-migrate safely and preserve paper_v1 */
+    char err[256] = {0};
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_mig", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+    const StPaperRecord *rec = st_repo_find_paper(repo, "paper_v1");
+    ASSERT_TRUE(rec != NULL, "legacy paper preserved");
+    ASSERT_TRUE(rec->arxiv_id && strcmp(rec->arxiv_id, "1901.00001") == 0, "arxiv_id backfilled");
+    ASSERT_TRUE(rec->content_checksum && strlen(rec->content_checksum) == 64, "SHA-256 checksum backfilled");
+    ASSERT_TRUE(rec->open_access && rec->provider && strcmp(rec->provider, "arxiv") == 0, "provider backfilled");
+
+    /* Persistent search_cache round-trip */
+    ASSERT_TRUE(st_repo_cache_put(repo, "k1", "openalex", "{\"ok\":true}", 600) == 0, "cache put");
+    char *cached = st_repo_cache_get(repo, "k1");
+    ASSERT_TRUE(cached && strcmp(cached, "{\"ok\":true}") == 0, "cache get hit");
+    free(cached);
+
+    /* History analytics: 0 reports (empty history) */
+    cJSON *ha0 = st_repo_get_history_analytics_json(repo);
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(ha0, "total_reports")->valueint == 0, "empty history total=0");
+    ASSERT_TRUE(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(ha0, "highest_similarity")), "empty history hi=null");
+    cJSON_Delete(ha0);
+
+    /* History analytics: 1 report (single report) */
+    st_repo_save_report(repo, "rep_1", "Doc One", "txt", 25.0, 20.0, 5.0, 1, "2026-01-01T10:00:00Z",
+                        "{\"ranked_sources\":[{\"doc_id\":\"paper_v1\",\"title\":\"Legacy arXiv Paper\",\"total_matched_tokens\":20,\"total_similarity_percent\":25.0}]}");
+    cJSON *ha1 = st_repo_get_history_analytics_json(repo);
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(ha1, "total_reports")->valueint == 1, "single report total=1");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(ha1, "average_similarity_percent")->valuedouble - 25.0) < 0.01, "single avg=25%");
+    cJSON_Delete(ha1);
+
+    /* History analytics: 2 reports + frequently matched source aggregation */
+    st_repo_save_report(repo, "rep_2", "Doc Two", "pdf", 75.0, 75.0, 0.0, 1, "2026-01-02T10:00:00Z",
+                        "{\"ranked_sources\":[{\"doc_id\":\"paper_v1\",\"title\":\"Legacy arXiv Paper\",\"total_matched_tokens\":60,\"total_similarity_percent\":75.0}]}");
+    cJSON *ha2 = st_repo_get_history_analytics_json(repo);
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(ha2, "total_reports")->valueint == 2, "multi total=2");
+    ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(ha2, "average_similarity_percent")->valuedouble - 50.0) < 0.01, "multi avg=50%");
+    const cJSON *fms = cJSON_GetObjectItemCaseSensitive(ha2, "frequently_matched_sources");
+    ASSERT_TRUE(cJSON_GetArraySize(fms) == 1, "1 frequently matched source");
+    ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(fms, 0), "matched_report_count")->valueint == 2, "matched in 2 reports");
+    cJSON_Delete(ha2);
+
+    st_repo_close(repo);
+    unlink(db_path);
+    return 0;
+}
+
+/* Test 27: Consent enforcement, cooperative cancellation, and local-only baseline regression */
+static int test_27_online_consent_cancellation_and_offline_regression(void) {
+    char db_path[] = "/tmp/st_test_onl_XXXXXX";
+    int fd = mkstemp(db_path);
+    ASSERT_TRUE(fd >= 0, "mkstemp");
+    close(fd);
+    unlink(db_path);
+
+    char err[256] = {0};
+    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_onl", 5, 4, err, sizeof(err));
+    ASSERT_TRUE(repo != NULL, err);
+
+    const char *sample = "Scaled dot product attention computes weighted averages of value vectors across sequence positions.";
+    StParsedDoc p;
+    st_parse_plain_text(sample, strlen(sample), &p, err, sizeof(err));
+
+    /* 1. Reject online analysis without explicit user consent */
+    StOnlineAnalysisOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.consent_external_search = false;
+    cJSON *no_consent = st_run_online_analysis_sync(repo, &p, "No Consent", NULL, &opts, NULL, err, sizeof(err));
+    ASSERT_TRUE(no_consent == NULL && strstr(err, "consent") != NULL, "online analysis requires explicit consent");
+
+    /* 2. Cooperative cancellation aborts immediately without network calls */
+    opts.consent_external_search = true;
+    volatile int cancel_flag = 1;
+    cJSON *cancelled = st_run_online_analysis_sync(repo, &p, "Cancelled", NULL, &opts, &cancel_flag, err, sizeof(err));
+    ASSERT_TRUE(cancelled == NULL, "pre-cancelled online job aborts cleanly");
+
+    st_parsed_doc_free(&p);
+    st_repo_close(repo);
+    unlink(db_path);
+
+    /* 3. Offline local baseline regression check against real local DB if present */
+    if (access("data/scholartrace.db", R_OK) == 0 && access("data/fixtures/synthetic_demo_submission.txt", R_OK) == 0) {
+        StRepository *live_repo = st_repo_open("data/scholartrace.db", "data/papers", 5, 4, err, sizeof(err));
+        ASSERT_TRUE(live_repo != NULL, "open live repo");
+        StParsedDoc demo_p;
+        ASSERT_TRUE(st_parse_file("data/fixtures/synthetic_demo_submission.txt", &demo_p, err, sizeof(err)) == 0, "parse demo");
+        StTokenizedDoc demo_q;
+        ASSERT_TRUE(st_tokenize_parsed_doc(&demo_p, "demo_reg", false, false, &demo_q) == 0, "tokenize demo");
+        StSimilarityResult reg;
+        ASSERT_TRUE(st_analyze_document(&demo_q, st_repo_get_index(live_repo), st_repo_doc_lookup_cb, live_repo, NULL, &reg) == 0, "analyze demo");
+        ASSERT_TRUE(fabs(reg.overall_similarity_percent - 37.41) < 0.05, "baseline regression overall == 37.41%");
+        ASSERT_TRUE(fabs(reg.exact_similarity_percent - 30.07) < 0.05, "baseline regression exact == 30.07%");
+        ASSERT_TRUE(fabs(reg.additional_approx_similarity_percent - 7.34) < 0.05, "baseline regression LCS == 7.34%");
+        st_similarity_result_free(&reg);
+        st_tokenized_doc_free(&demo_q);
+        st_parsed_doc_free(&demo_p);
+        st_repo_close(live_repo);
+    }
+    return 0;
+}
+
 int main(void) {
     printf("=== ScholarTrace ISO C17 Automated Test Suite ===\n");
     RUN_TEST(test_01_identical_documents);
@@ -719,6 +1270,14 @@ int main(void) {
     RUN_TEST(test_17_monotonic_deque_winnowing_correctness);
     RUN_TEST(test_18_rolling_hash_equals_direct_recomputation);
     RUN_TEST(test_19_docx_ssrf_security_exclusions_and_mergesort);
+    RUN_TEST(test_20_analytics_accuracy_and_distribution);
+    RUN_TEST(test_21_overlapping_sources_and_paragraph_boundaries);
+    RUN_TEST(test_22_keyword_frequency_and_query_generation);
+    RUN_TEST(test_23_api_response_parsing_all_providers);
+    RUN_TEST(test_24_deduplication_and_duplicate_imports);
+    RUN_TEST(test_25_security_ssrf_mime_and_unavailable_fulltext);
+    RUN_TEST(test_26_database_v1_to_v2_migration_and_history_analytics);
+    RUN_TEST(test_27_online_consent_cancellation_and_offline_regression);
 
     printf("------------------------------------------------\n");
     printf("C17 Test Results: %d passed, %d failed (total %d)\n", g_passed, g_failed, g_passed + g_failed);

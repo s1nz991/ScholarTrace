@@ -42,7 +42,9 @@ export default function ReportPage({ report, onNavigate }) {
       setPendingJump(null);
       setTimeout(() => {
         if (passageId && markRefs.current[passageId]) {
-          markRefs.current[passageId].scrollIntoView({ behavior: 'smooth', block: 'center' });
+          if (typeof markRefs.current[passageId].scrollIntoView === 'function') {
+            markRefs.current[passageId].scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
           return;
         }
         if (charStart != null && segOffsetRefs.current.length > 0) {
