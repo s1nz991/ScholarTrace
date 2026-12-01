@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_report.h"
+#include "st_analytics.h"
 #include "st_merge_sort.h"
 
 #include <inttypes.h>
@@ -185,12 +186,14 @@ static cJSON *intervals_to_json(const StInterval *ivs, size_t count) {
     return arr;
 }
 
-cJSON *st_create_and_save_report(
+cJSON *st_create_and_save_report_ex(
     StRepository *repo,
     const char *submission_title,
     const char *submission_format,
     const StTokenizedDoc *query_doc,
-    const StSimilarityResult *analysis
+    const StSimilarityResult *analysis,
+    const char *analysis_mode,
+    const cJSON *coverage_json
 ) {
     if (!repo || !query_doc || !analysis) return NULL;
 
@@ -199,11 +202,14 @@ cJSON *st_create_and_save_report(
     generate_report_id(report_id, sizeof(report_id));
     format_utc_now(created_at, sizeof(created_at));
 
+    const char *mode = (analysis_mode && *analysis_mode) ? analysis_mode : "local";
+
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "report_id", report_id);
     cJSON_AddStringToObject(root, "created_at", created_at);
     cJSON_AddStringToObject(root, "submission_title", submission_title ? submission_title : "Academic Submission");
     cJSON_AddStringToObject(root, "submission_format", submission_format ? submission_format : "text");
+    cJSON_AddStringToObject(root, "analysis_mode", mode);
     cJSON_AddNumberToObject(root, "page_count", (double)query_doc->page_count);
     cJSON_AddStringToObject(root, "disclaimer", DISCLAIMER_TEXT);
     cJSON_AddStringToObject(root, "highlighting_note", HIGHLIGHTING_NOTE);
@@ -382,6 +388,38 @@ cJSON *st_create_and_save_report(
     );
     free(pmeta);
 
+    /* Attach real report & document content analytics */
+    cJSON *analytics_json = st_build_report_analytics_json(query_doc, analysis, ranked_arr, passages_arr);
+    if (analytics_json) {
+        cJSON_AddItemToObject(root, "analytics", analytics_json);
+    }
+
+    /* Attach coverage & transparency metadata */
+    if (coverage_json) {
+        cJSON_AddItemToObject(root, "coverage", cJSON_Duplicate(coverage_json, true));
+    } else {
+        cJSON *cov = cJSON_AddObjectToObject(root, "coverage");
+        cJSON_AddStringToObject(cov, "analysis_mode", mode);
+        cJSON_AddArrayToObject(cov, "providers_searched");
+        cJSON_AddArrayToObject(cov, "queries_sent");
+        cJSON_AddNumberToObject(cov, "candidates_discovered", 0);
+        cJSON_AddNumberToObject(cov, "unique_candidates", 0);
+        cJSON_AddNumberToObject(cov, "papers_retrieved", 0);
+        cJSON_AddNumberToObject(cov, "papers_newly_indexed", 0);
+        cJSON_AddNumberToObject(cov, "papers_already_indexed", (double)analysis->total_indexed_docs);
+        cJSON_AddNumberToObject(cov, "papers_indexed", (double)analysis->total_indexed_docs);
+        cJSON_AddNumberToObject(cov, "papers_compared", (double)analysis->total_indexed_docs);
+        cJSON_AddNumberToObject(cov, "papers_inaccessible_or_failed", 0);
+        cJSON_AddBoolToObject(cov, "provider_search_incomplete", false);
+        cJSON_AddArrayToObject(cov, "provider_warnings");
+        cJSON_AddStringToObject(
+            cov, "transparency_note",
+            "Local analysis compared this document strictly against locally indexed full-text papers in this "
+            "ScholarTrace repository. Similarity results apply only to the documents compared and do not "
+            "claim exhaustive internet-wide coverage or guaranteed plagiarism detection."
+        );
+    }
+
     char *serialized = cJSON_PrintUnformatted(root);
     if (serialized) {
         st_repo_save_report(
@@ -399,6 +437,18 @@ cJSON *st_create_and_save_report(
         free(serialized);
     }
     return root;
+}
+
+cJSON *st_create_and_save_report(
+    StRepository *repo,
+    const char *submission_title,
+    const char *submission_format,
+    const StTokenizedDoc *query_doc,
+    const StSimilarityResult *analysis
+) {
+    return st_create_and_save_report_ex(
+        repo, submission_title, submission_format, query_doc, analysis, "local", NULL
+    );
 }
 
 static const char *jstr(const cJSON *obj, const char *key, const char *fallback) {

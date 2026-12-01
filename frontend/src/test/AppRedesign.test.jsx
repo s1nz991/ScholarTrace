@@ -106,9 +106,10 @@ describe('ScholarTrace UI Redesign', () => {
     });
     expect(screen.getByText(/Indexed words:/i)).toBeInTheDocument();
 
-    // Navigate to History (shows all 6 saved reports)
+    // Navigate to History (shows all 6 saved reports + History Analytics KPIs)
     fireEvent.click(screen.getByRole('button', { name: 'History' }));
     expect(screen.getByRole('heading', { name: 'History' })).toBeInTheDocument();
-    expect(screen.getByText('Saved Paper 6')).toBeInTheDocument();
+    expect(screen.getByTestId('history-analytics-kpis')).toBeInTheDocument();
+    expect(screen.getAllByText('Saved Paper 6').length).toBeGreaterThanOrEqual(1);
   });
 });

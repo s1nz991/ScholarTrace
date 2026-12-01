@@ -69,6 +69,11 @@ export async function fetchRecentReports(limit = 15) {
   return handleResponse(resp);
 }
 
+export async function fetchHistoryAnalytics() {
+  const resp = await fetch(`${API_BASE}/reports/analytics`);
+  return handleResponse(resp);
+}
+
 export async function fetchReport(reportId) {
   const resp = await fetch(`${API_BASE}/reports/${encodeURIComponent(reportId)}`);
   return handleResponse(resp);

@@ -1,4 +1,11 @@
-CC ?= gcc
+# Use system gcc if available; otherwise fall back to local bundled zig cc
+ifeq ($(origin CC), default)
+  ifneq ($(shell command -v gcc 2>/dev/null),)
+    CC := gcc
+  else ifneq ($(wildcard .tools/zig/zig),)
+    CC := .tools/zig/zig cc
+  endif
+endif
 CFLAGS_STRICT = -std=c17 -O2 -Wall -Wextra -Wpedantic -Iinclude -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz
 CFLAGS_3P = -O2 -w -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz \
             -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
@@ -16,7 +23,8 @@ DSA_SRCS = \
 	src/inverted_index.c \
 	src/passage_matcher.c \
 	src/lcs.c \
-	src/similarity.c
+	src/similarity.c \
+	src/analytics.c
 
 SERVICE_SRCS = \
 	src/doc_parser.c \
@@ -46,7 +54,9 @@ all: $(TARGET)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
+HEADERS = $(wildcard include/*.h)
+
+$(BUILD_DIR)/%.o: src/%.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(CFLAGS_STRICT) -c $< -o $@
 
 $(BUILD_DIR)/sqlite3.o: third_party/sqlite/sqlite3.c | $(BUILD_DIR)

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PassageInspector from '../components/PassageInspector';
+import ReportAnalytics from '../components/ReportAnalytics';
 import { formatSourceTypeLabel, getSourceColor } from '../components/HighlightPalette';
 import { getExportReportUrl } from '../services/api';
 
@@ -17,18 +18,44 @@ function formatReportDate(isoString) {
 }
 
 export default function ReportPage({ report, onNavigate }) {
+  const [activeTab, setActiveTab] = useState('detailed'); // 'detailed' | 'analytics'
   const [matchTypeFilter, setMatchTypeFilter] = useState('all'); // 'all' | 'exact' | 'potential_modified'
   const [sourceFilter, setSourceFilter] = useState('all'); // 'all' | doc_id
   const [selectedPassageIds, setSelectedPassageIds] = useState([]);
   const [activePassageId, setActivePassageId] = useState(null);
+  const [pendingJump, setPendingJump] = useState(null);
   const markRefs = useRef({});
+  const segOffsetRefs = useRef([]);
 
   useEffect(() => {
+    setActiveTab('detailed');
     setMatchTypeFilter('all');
     setSourceFilter('all');
     setSelectedPassageIds([]);
     setActivePassageId(null);
+    setPendingJump(null);
   }, [report?.report_id]);
+
+  useEffect(() => {
+    if (activeTab === 'detailed' && pendingJump) {
+      const { passageId, charStart } = pendingJump;
+      setPendingJump(null);
+      setTimeout(() => {
+        if (passageId && markRefs.current[passageId]) {
+          markRefs.current[passageId].scrollIntoView({ behavior: 'smooth', block: 'center' });
+          return;
+        }
+        if (charStart != null && segOffsetRefs.current.length > 0) {
+          const match =
+            segOffsetRefs.current.find((item) => item.end > charStart) ||
+            segOffsetRefs.current[segOffsetRefs.current.length - 1];
+          if (match?.el && typeof match.el.scrollIntoView === 'function') {
+            match.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+        }
+      }, 30);
+    }
+  }, [activeTab, pendingJump]);
 
   const passageById = useMemo(() => {
     const map = {};
@@ -69,6 +96,8 @@ export default function ReportPage({ report, onNavigate }) {
         const primary = matchingIds.length ? passageById[matchingIds[0]] : null;
         pageSegs.push({
           key: `${ps.page}-${s}-${e}`,
+          start: s,
+          end: e,
           text: textSlice,
           matchingIds,
           primary,
@@ -178,8 +207,23 @@ export default function ReportPage({ report, onNavigate }) {
     setActivePassageId(null);
   }
 
+  function handleJumpFromAnalytics({ passageId, charStart }) {
+    setMatchTypeFilter('all');
+    setSourceFilter('all');
+    if (passageId) {
+      setSelectedPassageIds([passageId]);
+      setActivePassageId(passageId);
+    }
+    setPendingJump({ passageId: passageId || null, charStart: charStart ?? null });
+    setActiveTab('detailed');
+  }
+
   const hasMultiplePages = pageBlocks.length > 1;
   markRefs.current = {};
+  segOffsetRefs.current = [];
+  const coverage = report.coverage || null;
+  const isOnlineReport =
+    report.analysis_mode === 'online_assisted' || coverage?.analysis_mode === 'online_assisted';
 
   return (
     <div>
@@ -189,7 +233,9 @@ export default function ReportPage({ report, onNavigate }) {
           <h1 className="page-title">{report.submission_title}</h1>
           <div className="report-meta">
             {report.submission_format.toUpperCase()} · {report.page_count}{' '}
-            {report.page_count === 1 ? 'page' : 'pages'} · {formatReportDate(report.created_at)}
+            {report.page_count === 1 ? 'page' : 'pages'} ·{' '}
+            {isOnlineReport ? 'Online-assisted analysis' : 'Local repository analysis'} ·{' '}
+            {formatReportDate(report.created_at)}
           </div>
         </div>
         <div className="no-print" style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -210,6 +256,76 @@ export default function ReportPage({ report, onNavigate }) {
         </div>
       </div>
 
+      {/* Report Tabs: Detailed report | Analytics */}
+      <div className="tab-bar no-print" role="tablist" aria-label="Report views">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'detailed'}
+          className={`tab-btn ${activeTab === 'detailed' ? 'active' : ''}`}
+          onClick={() => setActiveTab('detailed')}
+        >
+          Detailed report
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'analytics'}
+          className={`tab-btn ${activeTab === 'analytics' ? 'active' : ''}`}
+          onClick={() => setActiveTab('analytics')}
+        >
+          Analytics
+        </button>
+      </div>
+
+      {/* Coverage & Transparency Banner for Online-Assisted Reports */}
+      {isOnlineReport && coverage && (
+        <section className="coverage-panel" aria-label="Online search coverage and transparency" data-testid="coverage-panel">
+          <div className="coverage-header">
+            <strong>Online-assisted coverage</strong>
+            <span>
+              Providers searched:{' '}
+              {(coverage.providers_searched || []).length > 0
+                ? coverage.providers_searched.join(', ')
+                : 'None'}
+            </span>
+          </div>
+          <div className="coverage-metrics">
+            <span>
+              Candidates discovered: <strong>{coverage.candidates_discovered ?? 0}</strong>
+            </span>
+            <span>
+              Unique candidates: <strong>{coverage.unique_candidates ?? 0}</strong>
+            </span>
+            <span>
+              Papers retrieved: <strong>{coverage.papers_retrieved ?? 0}</strong>
+            </span>
+            <span>
+              Papers indexed: <strong>{coverage.papers_indexed ?? 0}</strong>
+            </span>
+            <span>
+              Papers compared: <strong>{coverage.papers_compared ?? metrics.total_indexed_docs}</strong>
+            </span>
+            <span>
+              Inaccessible / failed: <strong>{coverage.papers_inaccessible_or_failed ?? 0}</strong>
+            </span>
+            <span>
+              Provider search status:{' '}
+              <strong>{coverage.provider_search_incomplete ? 'Incomplete (partial)' : 'Complete'}</strong>
+            </span>
+          </div>
+          {coverage.provider_search_incomplete && (coverage.provider_warnings || []).length > 0 && (
+            <div className="coverage-warning">
+              Partial search warning: {coverage.provider_warnings.join(' · ')}
+            </div>
+          )}
+          <p className="coverage-note">
+            {coverage.transparency_note ||
+              'Similarity results apply strictly to the documents actually retrieved and compared. A paper appearing in an external catalog does not mean its full text was analyzed.'}
+          </p>
+        </section>
+      )}
+
       {/* Active Exclusions Notice */}
       {(exclusions.exclude_bibliography || exclusions.exclude_quotes) && (
         <div className="notice">
@@ -222,7 +338,10 @@ export default function ReportPage({ report, onNavigate }) {
         </div>
       )}
 
-      {/* 70 / 30 Document Review Layout */}
+      {activeTab === 'analytics' ? (
+        <ReportAnalytics report={report} onJumpToPassage={handleJumpFromAnalytics} />
+      ) : (
+      /* 70 / 30 Document Review Layout */
       <div className="report-workspace">
         {/* Left Section (~70%): Document Reader */}
         <div>
@@ -306,7 +425,16 @@ export default function ReportPage({ report, onNavigate }) {
                 {hasMultiplePages && <div className="page-divider">Page {pb.page}</div>}
                 {pb.segments.map((seg) => {
                   if (!seg.primary) {
-                    return <span key={seg.key}>{seg.text}</span>;
+                    return (
+                      <span
+                        key={seg.key}
+                        ref={(el) => {
+                          if (el) segOffsetRefs.current.push({ start: seg.start, end: seg.end, el });
+                        }}
+                      >
+                        {seg.text}
+                      </span>
+                    );
                   }
                   const color = getSourceColor(seg.primary.color_index);
                   const isSelected = seg.matchingIds.includes(activePassageId);
@@ -515,12 +643,13 @@ export default function ReportPage({ report, onNavigate }) {
 
           {/* Academic Integrity Disclaimer */}
           <div className="report-disclaimer">
-            Similarity is calculated against the indexed repository and does not by itself establish
-            plagiarism. Overlapping passages may reflect cited definitions, quotations, or standard
-            academic phrasing.
+            Similarity is calculated against the documents actually compared and does not by itself
+            establish plagiarism. Overlapping passages may reflect cited definitions, quotations, or
+            standard academic phrasing.
           </div>
         </aside>
       </div>
+      )}
     </div>
   );
 }

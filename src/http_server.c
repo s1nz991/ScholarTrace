@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_http_server.h"
+#include "st_analytics.h"
 #include "st_doc_parser.h"
 #include "st_report.h"
 #include "st_similarity.h"
@@ -631,6 +632,15 @@ static int handle_reports_dispatch(struct mg_connection *conn, void *cbdata) {
         return 200;
     }
 
+    if (strcmp(uri, "/api/reports/analytics") == 0 || strcmp(uri, "/api/reports/analytics/") == 0) {
+        cJSON *ha = st_repo_get_history_analytics_json(ctx->repo);
+        char *s = cJSON_PrintUnformatted(ha);
+        cJSON_Delete(ha);
+        send_json_response(conn, 200, "OK", s);
+        free(s);
+        return 200;
+    }
+
     if (strncmp(uri, "/api/reports/", 13) == 0) {
         const char *rest = uri + 13;
         char rep_id[96];
@@ -659,8 +669,21 @@ static int handle_reports_dispatch(struct mg_connection *conn, void *cbdata) {
             return 404;
         }
 
+        /* Hydrate analytics on the fly for older saved reports that predate V2 */
+        cJSON *parsed = cJSON_Parse(json);
+        if (parsed) {
+            if (!cJSON_GetObjectItemCaseSensitive(parsed, "analytics")) {
+                cJSON *hydrated = st_build_analytics_from_saved_report(parsed);
+                if (hydrated) {
+                    cJSON_AddItemToObject(parsed, "analytics", hydrated);
+                }
+            }
+            if (!cJSON_GetObjectItemCaseSensitive(parsed, "analysis_mode")) {
+                cJSON_AddStringToObject(parsed, "analysis_mode", "local");
+            }
+        }
+
         if (is_export) {
-            cJSON *parsed = cJSON_Parse(json);
             free(json);
             char *pretty = parsed ? cJSON_Print(parsed) : NULL;
             cJSON_Delete(parsed);
@@ -678,6 +701,11 @@ static int handle_reports_dispatch(struct mg_connection *conn, void *cbdata) {
             free(pretty);
             return 200;
         } else {
+            if (parsed) {
+                free(json);
+                json = cJSON_PrintUnformatted(parsed);
+                cJSON_Delete(parsed);
+            }
             send_json_response(conn, 200, "OK", json);
             free(json);
             return 200;

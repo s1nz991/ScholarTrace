@@ -111,6 +111,7 @@ int st_repo_save_report(
 );
 char *st_repo_get_report_json(StRepository *repo, const char *report_id);
 cJSON *st_repo_list_recent_reports_json(StRepository *repo, int limit);
+cJSON *st_repo_get_history_analytics_json(StRepository *repo);
 
 /* Build a transient inverted index when caller requests non-default k/w */
 StInvertedIndex *st_repo_build_transient_index(StRepository *repo, int k, int w);

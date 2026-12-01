@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_repository.h"
+#include "st_merge_sort.h"
 #include "st_rolling_hash.h"
 #include "st_winnowing.h"
 #include "sqlite3.h"
@@ -8,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1312,6 +1314,227 @@ cJSON *st_repo_list_recent_reports_json(StRepository *repo, int limit) {
     }
     pthread_mutex_unlock(&repo->lock);
     return arr;
+}
+
+/* Separate-chaining hash table for aggregating frequently matched sources across saved reports */
+typedef struct StHistSourceNode {
+    char *doc_id;
+    char *title;
+    char *doi;
+    char *source_url;
+    size_t report_count;
+    size_t total_matched_words;
+    double sum_similarity_percent;
+    struct StHistSourceNode *next;
+} StHistSourceNode;
+
+static uint64_t hist_hash_str(const char *s) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint64_t)(*p);
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static int compare_hist_sources(const void *a, const void *b, void *ctx) {
+    (void)ctx;
+    const StHistSourceNode *sa = *(const StHistSourceNode *const *)a;
+    const StHistSourceNode *sb = *(const StHistSourceNode *const *)b;
+    if (sa->report_count > sb->report_count) return -1;
+    if (sa->report_count < sb->report_count) return 1;
+    if (sa->total_matched_words > sb->total_matched_words) return -1;
+    if (sa->total_matched_words < sb->total_matched_words) return 1;
+    return strcmp(sa->title ? sa->title : "", sb->title ? sb->title : "");
+}
+
+cJSON *st_repo_get_history_analytics_json(StRepository *repo) {
+    cJSON *root = cJSON_CreateObject();
+    if (!repo) return root;
+
+    pthread_mutex_lock(&repo->lock);
+
+    cJSON *timeline = cJSON_CreateArray();
+    size_t total_reports = 0;
+    double sum_sim = 0.0;
+    bool has_extrema = false;
+    double max_sim = -1.0, min_sim = 101.0;
+    char max_id[64] = {0}, max_title[256] = {0}, max_date[48] = {0};
+    char min_id[64] = {0}, min_title[256] = {0}, min_date[48] = {0};
+
+    const size_t BUCKETS = 128;
+    StHistSourceNode **buckets = (StHistSourceNode **)calloc(BUCKETS, sizeof(StHistSourceNode *));
+    size_t unique_sources = 0;
+
+    sqlite3_stmt *stmt = NULL;
+    const char *sql =
+        "SELECT id, submission_title, submission_format, overall_similarity, exact_similarity,"
+        " additional_approx_similarity, source_count, created_at, report_json "
+        "FROM reports ORDER BY created_at ASC, rowid ASC;";
+
+    if (sqlite3_prepare_v2(repo->db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        while (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *rid = col_text(stmt, 0);
+            const char *title = col_text(stmt, 1);
+            const char *fmt = col_text(stmt, 2);
+            double overall = sqlite3_column_double(stmt, 3);
+            double exact = sqlite3_column_double(stmt, 4);
+            double approx = sqlite3_column_double(stmt, 5);
+            int src_cnt = sqlite3_column_int(stmt, 6);
+            const char *created = col_text(stmt, 7);
+            const char *rjson = col_text(stmt, 8);
+
+            total_reports++;
+            sum_sim += overall;
+
+            if (!has_extrema || overall > max_sim) {
+                max_sim = overall;
+                snprintf(max_id, sizeof(max_id), "%s", rid ? rid : "");
+                snprintf(max_title, sizeof(max_title), "%s", title ? title : "");
+                snprintf(max_date, sizeof(max_date), "%s", created ? created : "");
+            }
+            if (!has_extrema || overall < min_sim) {
+                min_sim = overall;
+                snprintf(min_id, sizeof(min_id), "%s", rid ? rid : "");
+                snprintf(min_title, sizeof(min_title), "%s", title ? title : "");
+                snprintf(min_date, sizeof(min_date), "%s", created ? created : "");
+            }
+            has_extrema = true;
+
+            const char *analysis_mode = "local";
+            cJSON *parsed = rjson ? cJSON_Parse(rjson) : NULL;
+            if (parsed) {
+                const cJSON *am = cJSON_GetObjectItemCaseSensitive(parsed, "analysis_mode");
+                if (cJSON_IsString(am) && am->valuestring) analysis_mode = am->valuestring;
+
+                const cJSON *rsrcs = cJSON_GetObjectItemCaseSensitive(parsed, "ranked_sources");
+                if (cJSON_IsArray(rsrcs) && buckets) {
+                    int n = cJSON_GetArraySize(rsrcs);
+                    for (int i = 0; i < n; i++) {
+                        const cJSON *s = cJSON_GetArrayItem(rsrcs, i);
+                        const cJSON *did_j = cJSON_GetObjectItemCaseSensitive(s, "doc_id");
+                        const cJSON *t_j = cJSON_GetObjectItemCaseSensitive(s, "title");
+                        const cJSON *doi_j = cJSON_GetObjectItemCaseSensitive(s, "doi");
+                        const cJSON *url_j = cJSON_GetObjectItemCaseSensitive(s, "source_url");
+                        const cJSON *mw_j = cJSON_GetObjectItemCaseSensitive(s, "total_matched_tokens");
+                        const cJSON *sp_j = cJSON_GetObjectItemCaseSensitive(s, "total_similarity_percent");
+                        const char *key = (cJSON_IsString(did_j) && did_j->valuestring) ? did_j->valuestring : NULL;
+                        if (!key) continue;
+
+                        size_t b = (size_t)(hist_hash_str(key) & (BUCKETS - 1));
+                        StHistSourceNode *node = buckets[b];
+                        while (node && strcmp(node->doc_id, key) != 0) node = node->next;
+                        if (!node) {
+                            node = (StHistSourceNode *)calloc(1, sizeof(StHistSourceNode));
+                            if (!node) continue;
+                            node->doc_id = st_strdup(key);
+                            node->title = st_strdup((cJSON_IsString(t_j) && t_j->valuestring) ? t_j->valuestring : key);
+                            node->doi = (cJSON_IsString(doi_j) && doi_j->valuestring) ? st_strdup(doi_j->valuestring) : NULL;
+                            node->source_url = (cJSON_IsString(url_j) && url_j->valuestring) ? st_strdup(url_j->valuestring) : NULL;
+                            node->next = buckets[b];
+                            buckets[b] = node;
+                            unique_sources++;
+                        }
+                        node->report_count++;
+                        node->total_matched_words += (cJSON_IsNumber(mw_j) ? (size_t)mw_j->valuedouble : 0);
+                        node->sum_similarity_percent += (cJSON_IsNumber(sp_j) ? sp_j->valuedouble : 0.0);
+                    }
+                }
+            }
+
+            cJSON *pt = cJSON_CreateObject();
+            cJSON_AddStringToObject(pt, "report_id", rid ? rid : "");
+            cJSON_AddStringToObject(pt, "submission_title", title ? title : "");
+            cJSON_AddStringToObject(pt, "submission_format", fmt ? fmt : "text");
+            cJSON_AddStringToObject(pt, "analysis_mode", analysis_mode);
+            cJSON_AddNumberToObject(pt, "overall_similarity", overall);
+            cJSON_AddNumberToObject(pt, "exact_similarity", exact);
+            cJSON_AddNumberToObject(pt, "additional_approx_similarity", approx);
+            cJSON_AddNumberToObject(pt, "source_count", src_cnt);
+            cJSON_AddStringToObject(pt, "created_at", created ? created : "");
+            cJSON_AddItemToArray(timeline, pt);
+
+            cJSON_Delete(parsed);
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    pthread_mutex_unlock(&repo->lock);
+
+    cJSON_AddNumberToObject(root, "total_reports", (double)total_reports);
+    double avg_sim = (total_reports > 0) ? (floor((sum_sim / (double)total_reports) * 100.0 + 0.5) / 100.0) : 0.0;
+    cJSON_AddNumberToObject(root, "average_similarity_percent", avg_sim);
+
+    if (has_extrema) {
+        cJSON *hi = cJSON_AddObjectToObject(root, "highest_similarity");
+        cJSON_AddNumberToObject(hi, "percent", floor(max_sim * 100.0 + 0.5) / 100.0);
+        cJSON_AddStringToObject(hi, "report_id", max_id);
+        cJSON_AddStringToObject(hi, "submission_title", max_title);
+        cJSON_AddStringToObject(hi, "created_at", max_date);
+
+        cJSON *lo = cJSON_AddObjectToObject(root, "lowest_similarity");
+        cJSON_AddNumberToObject(lo, "percent", floor(min_sim * 100.0 + 0.5) / 100.0);
+        cJSON_AddStringToObject(lo, "report_id", min_id);
+        cJSON_AddStringToObject(lo, "submission_title", min_title);
+        cJSON_AddStringToObject(lo, "created_at", min_date);
+    } else {
+        cJSON_AddNullToObject(root, "highest_similarity");
+        cJSON_AddNullToObject(root, "lowest_similarity");
+    }
+
+    cJSON_AddItemToObject(root, "timeline", timeline);
+
+    /* Sort frequently matched sources via explicit st_merge_sort */
+    cJSON *freq_arr = cJSON_AddArrayToObject(root, "frequently_matched_sources");
+    if (buckets && unique_sources > 0) {
+        StHistSourceNode **list = (StHistSourceNode **)malloc(unique_sources * sizeof(StHistSourceNode *));
+        size_t idx = 0;
+        for (size_t b = 0; b < BUCKETS; b++) {
+            for (StHistSourceNode *n = buckets[b]; n; n = n->next) {
+                list[idx++] = n;
+            }
+        }
+        if (idx > 1) {
+            st_merge_sort(list, idx, sizeof(StHistSourceNode *), compare_hist_sources, NULL);
+        }
+        size_t cap_out = idx > 15 ? 15 : idx;
+        for (size_t i = 0; i < cap_out; i++) {
+            StHistSourceNode *n = list[i];
+            cJSON *so = cJSON_CreateObject();
+            cJSON_AddStringToObject(so, "doc_id", n->doc_id);
+            cJSON_AddStringToObject(so, "title", n->title ? n->title : n->doc_id);
+            if (n->doi) cJSON_AddStringToObject(so, "doi", n->doi);
+            else cJSON_AddNullToObject(so, "doi");
+            if (n->source_url) cJSON_AddStringToObject(so, "source_url", n->source_url);
+            else cJSON_AddNullToObject(so, "source_url");
+            cJSON_AddNumberToObject(so, "matched_report_count", (double)n->report_count);
+            cJSON_AddNumberToObject(so, "total_matched_words", (double)n->total_matched_words);
+            double avg_src_pct = (n->report_count > 0)
+                                     ? floor((n->sum_similarity_percent / (double)n->report_count) * 100.0 + 0.5) / 100.0
+                                     : 0.0;
+            cJSON_AddNumberToObject(so, "average_similarity_percent", avg_src_pct);
+            cJSON_AddItemToArray(freq_arr, so);
+        }
+        free(list);
+    }
+
+    if (buckets) {
+        for (size_t b = 0; b < BUCKETS; b++) {
+            StHistSourceNode *n = buckets[b];
+            while (n) {
+                StHistSourceNode *nxt = n->next;
+                free(n->doc_id);
+                free(n->title);
+                free(n->doi);
+                free(n->source_url);
+                free(n);
+                n = nxt;
+            }
+        }
+        free(buckets);
+    }
+
+    return root;
 }
 
 StInvertedIndex *st_repo_build_transient_index(StRepository *repo, int k, int w) {
