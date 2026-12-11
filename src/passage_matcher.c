@@ -1,4 +1,5 @@
 #include "st_passage_matcher.h"
+#include "st_analytics.h"
 #include "st_merge_sort.h"
 #include "st_rolling_hash.h"
 
@@ -153,7 +154,7 @@ void st_source_match_outcome_free(StSourceMatchOutcome *outcome) {
     memset(outcome, 0, sizeof(*outcome));
 }
 
-int st_match_exact_passages_for_source(
+int st_match_exact_passages_for_source_ex(
     const char *doc_id,
     const StTokenizedDoc *query_doc,
     const StTokenizedDoc *source_doc,
@@ -161,6 +162,8 @@ int st_match_exact_passages_for_source(
     size_t anchor_count,
     size_t k,
     size_t min_passage_length,
+    bool exclude_insignificant_matches,
+    size_t min_distinct_meaningful_words,
     StSourceMatchOutcome *out_outcome
 ) {
     if (!doc_id || !query_doc || !source_doc || !out_outcome) return -1;
@@ -267,12 +270,31 @@ int st_match_exact_passages_for_source(
         current_diag_end = qr;
         out_outcome->raw_extended_count++;
 
-        if (qr - ql >= min_passage_length) {
-            raw_spans[raw_count].q_start = ql;
-            raw_spans[raw_count].q_end = qr;
-            raw_spans[raw_count].s_start = sl;
-            raw_spans[raw_count].s_end = sr;
-            raw_count++;
+        size_t span_len = qr - ql;
+        size_t eff_min_len = (min_passage_length >= 2) ? min_passage_length : 2;
+        if (span_len >= eff_min_len) {
+            size_t total_meaningful = 0;
+            size_t distinct_meaningful = st_count_distinct_meaningful_range(
+                query_doc->tokens, ql, qr, &total_meaningful
+            );
+            /* Always reject stop-word-only / non-meaningful-only spans; when insignificant-match
+             * filtering is enabled (default), also require >= min_distinct_meaningful_words (default 4). */
+            bool acceptable = (total_meaningful > 0);
+            if (acceptable && exclude_insignificant_matches) {
+                size_t req_distinct = (min_distinct_meaningful_words > 0)
+                                          ? min_distinct_meaningful_words
+                                          : ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS;
+                if (distinct_meaningful < req_distinct) {
+                    acceptable = false;
+                }
+            }
+            if (acceptable) {
+                raw_spans[raw_count].q_start = ql;
+                raw_spans[raw_count].q_end = qr;
+                raw_spans[raw_count].s_start = sl;
+                raw_spans[raw_count].s_end = sr;
+                raw_count++;
+            }
         }
     }
 
@@ -377,4 +399,28 @@ int st_match_exact_passages_for_source(
 
     free(accepted);
     return 0;
+}
+
+int st_match_exact_passages_for_source(
+    const char *doc_id,
+    const StTokenizedDoc *query_doc,
+    const StTokenizedDoc *source_doc,
+    const StAnchorMatch *anchors,
+    size_t anchor_count,
+    size_t k,
+    size_t min_passage_length,
+    StSourceMatchOutcome *out_outcome
+) {
+    return st_match_exact_passages_for_source_ex(
+        doc_id,
+        query_doc,
+        source_doc,
+        anchors,
+        anchor_count,
+        k,
+        min_passage_length,
+        true,
+        ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS,
+        out_outcome
+    );
 }

@@ -13,16 +13,16 @@
 
 /* Alphabetically sorted English + academic boilerplate stop-word list for O(log S) binary search */
 static const char *const ST_STOP_WORDS[] = {
-    "a", "about", "above", "across", "after", "again", "against", "all", "almost", "alone",
+    "a", "about", "above", "across", "after", "again", "against", "al", "all", "almost", "alone",
     "along", "already", "also", "although", "always", "am", "among", "an", "and", "another",
-    "any", "anybody", "anyone", "anything", "anywhere", "are", "aren", "around", "as", "at",
+    "any", "anybody", "anyone", "anything", "anywhere", "are", "aren", "arent", "around", "as", "at",
     "back", "be", "became", "because", "become", "becomes", "been", "before", "being", "below",
-    "between", "both", "but", "by", "can", "cannot", "could", "couldn", "did", "didn", "do",
-    "does", "doesn", "doing", "don", "done", "down", "during", "each", "either", "else", "enough",
+    "between", "both", "but", "by", "can", "cannot", "cant", "could", "couldn", "couldnt", "did", "didn", "didnt", "do",
+    "does", "doesn", "doesnt", "doing", "don", "done", "dont", "down", "during", "each", "eg", "either", "else", "enough",
     "et", "etc", "even", "ever", "every", "few", "fig", "figure", "first", "for", "found",
-    "from", "further", "get", "give", "given", "go", "had", "has", "hasn", "have", "haven",
+    "from", "further", "get", "give", "given", "go", "had", "hadnt", "has", "hasn", "hasnt", "have", "haven", "havent",
     "having", "he", "her", "here", "hers", "herself", "him", "himself", "his", "how", "however",
-    "i", "ie", "if", "in", "indeed", "into", "is", "isn", "it", "its", "itself", "just", "keep",
+    "i", "ie", "if", "in", "indeed", "into", "is", "isn", "isnt", "it", "its", "itself", "just", "keep",
     "known", "last", "least", "less", "let", "like", "likely", "ll", "made", "make", "makes",
     "many", "may", "me", "might", "more", "moreover", "most", "mostly", "much", "must", "my",
     "myself", "namely", "near", "neither", "never", "new", "next", "no", "nobody", "non", "none",
@@ -30,20 +30,31 @@ static const char *const ST_STOP_WORDS[] = {
     "onto", "or", "other", "others", "otherwise", "our", "ours", "ourselves", "out", "over",
     "own", "paper", "part", "per", "perhaps", "put", "quite", "rather", "re", "really", "regarding",
     "same", "say", "section", "see", "seem", "seemed", "seeming", "seems", "several", "shall",
-    "she", "should", "show", "shown", "shows", "since", "so", "some", "somehow", "someone",
+    "she", "should", "shouldnt", "show", "shown", "shows", "since", "so", "some", "somehow", "someone",
     "something", "sometimes", "somewhere", "still", "study", "such", "table", "take", "taken",
-    "than", "that", "the", "their", "theirs", "them", "themselves", "then", "thence", "there",
-    "thereafter", "thereby", "therefore", "therein", "thereupon", "these", "they", "this",
+    "than", "that", "thats", "the", "their", "theirs", "them", "themselves", "then", "thence", "there",
+    "thereafter", "thereby", "therefore", "therein", "theres", "thereupon", "these", "they", "theyre", "this",
     "those", "though", "three", "through", "throughout", "thru", "thus", "to", "together", "too",
     "toward", "towards", "two", "under", "until", "up", "upon", "us", "use", "used", "using",
-    "ve", "very", "via", "was", "wasn", "we", "well", "were", "weren", "what", "whatever",
+    "ve", "very", "via", "was", "wasn", "wasnt", "we", "well", "were", "weren", "werent", "what", "whatever",
     "when", "whence", "whenever", "where", "whereafter", "whereas", "whereby", "wherein",
     "whereupon", "wherever", "whether", "which", "while", "whither", "who", "whoever", "whole",
-    "whom", "whose", "why", "will", "with", "within", "without", "won", "work", "would",
-    "wouldn", "yet", "you", "your", "yours", "yourself", "yourselves"
+    "whom", "whose", "why", "will", "with", "within", "without", "won", "wont", "work", "would",
+    "wouldn", "wouldnt", "yet", "you", "your", "yours", "yourself", "yourselves"
 };
 
 static const size_t ST_STOP_WORDS_COUNT = sizeof(ST_STOP_WORDS) / sizeof(ST_STOP_WORDS[0]);
+
+static int ascii_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a);
+        int cb = tolower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        a++;
+        b++;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
 
 bool st_is_stop_word(const char *normalized_word) {
     if (!normalized_word || !*normalized_word) return true;
@@ -51,7 +62,7 @@ bool st_is_stop_word(const char *normalized_word) {
     size_t hi = ST_STOP_WORDS_COUNT;
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
-        int cmp = strcmp(normalized_word, ST_STOP_WORDS[mid]);
+        int cmp = ascii_strcasecmp(normalized_word, ST_STOP_WORDS[mid]);
         if (cmp == 0) return true;
         if (cmp < 0) hi = mid;
         else lo = mid + 1;
@@ -65,6 +76,112 @@ static bool is_purely_numeric(const char *s) {
         if (!isdigit((unsigned char)*p)) return false;
     }
     return true;
+}
+
+bool st_is_meaningful_word(const char *word) {
+    if (!word || !*word) return false;
+    size_t len = 0;
+    bool has_alpha = false;
+    for (const unsigned char *p = (const unsigned char *)word; *p; p++) {
+        if (isalpha(*p)) has_alpha = true;
+        len++;
+    }
+    if (len < 2 || !has_alpha) return false;
+    if (is_purely_numeric(word)) return false;
+    if (st_is_stop_word(word)) return false;
+    return true;
+}
+
+size_t st_count_distinct_meaningful_indices(
+    const StToken *tokens,
+    size_t token_count,
+    const size_t *indices,
+    size_t index_count,
+    size_t *out_total_meaningful
+) {
+    if (out_total_meaningful) *out_total_meaningful = 0;
+    if (!tokens || !indices || index_count == 0) return 0;
+
+    const char *stack_seen[64];
+    const char **seen = stack_seen;
+    size_t seen_cap = 64;
+    bool heap_alloc = false;
+
+    if (index_count > seen_cap) {
+        seen = (const char **)malloc(index_count * sizeof(const char *));
+        if (!seen) return 0;
+        seen_cap = index_count;
+        heap_alloc = true;
+    }
+
+    size_t total = 0;
+    size_t distinct = 0;
+    for (size_t i = 0; i < index_count; i++) {
+        size_t idx = indices[i];
+        if (idx >= token_count) continue;
+        const char *w = tokens[idx].normalized;
+        if (!st_is_meaningful_word(w)) continue;
+        total++;
+        bool dup = false;
+        for (size_t j = 0; j < distinct; j++) {
+            if (ascii_strcasecmp(seen[j], w) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && distinct < seen_cap) {
+            seen[distinct++] = w;
+        }
+    }
+
+    if (heap_alloc) free(seen);
+    if (out_total_meaningful) *out_total_meaningful = total;
+    return distinct;
+}
+
+size_t st_count_distinct_meaningful_range(
+    const StToken *tokens,
+    size_t start,
+    size_t end,
+    size_t *out_total_meaningful
+) {
+    if (out_total_meaningful) *out_total_meaningful = 0;
+    if (!tokens || end <= start) return 0;
+
+    size_t count = end - start;
+    const char *stack_seen[64];
+    const char **seen = stack_seen;
+    size_t seen_cap = 64;
+    bool heap_alloc = false;
+
+    if (count > seen_cap) {
+        seen = (const char **)malloc(count * sizeof(const char *));
+        if (!seen) return 0;
+        seen_cap = count;
+        heap_alloc = true;
+    }
+
+    size_t total = 0;
+    size_t distinct = 0;
+    for (size_t idx = start; idx < end; idx++) {
+        const char *w = tokens[idx].normalized;
+        if (!st_is_meaningful_word(w)) continue;
+        total++;
+        bool dup = false;
+        for (size_t j = 0; j < distinct; j++) {
+            if (ascii_strcasecmp(seen[j], w) == 0) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup && distinct < seen_cap) {
+            seen[distinct++] = w;
+        }
+    }
+
+    if (heap_alloc) free(seen);
+    if (out_total_meaningful) *out_total_meaningful = total;
+    return distinct;
 }
 
 static double round2(double v) {
@@ -577,6 +694,8 @@ typedef struct {
     size_t query_char_end;
     int query_page_start;
     size_t matched_token_count;
+    const size_t *aligned_query_positions;
+    size_t aligned_count;
     const char *query_excerpt;
 } StPassageView;
 
@@ -645,12 +764,21 @@ static cJSON *build_analytics_core(
             const char *doc_id = json_str(so, "doc_id", "");
             for (size_t p = 0; p < pview_count; p++) {
                 if (strcmp(pviews[p].doc_id, doc_id) != 0) continue;
-                size_t ts = pviews[p].query_start_token;
-                size_t te = pviews[p].query_end_token;
-                if (te > tok_cnt) te = tok_cnt;
-                for (size_t t = ts; t < te; t++) {
-                    if (query_doc->tokens[t].eligible && (exact_mask[t] || approx_mask[t])) {
-                        per_src_masks[s][t] = 1;
+                if (!pviews[p].is_exact && pviews[p].aligned_query_positions && pviews[p].aligned_count > 0) {
+                    for (size_t ai = 0; ai < pviews[p].aligned_count; ai++) {
+                        size_t t = pviews[p].aligned_query_positions[ai];
+                        if (t < tok_cnt && query_doc->tokens[t].eligible && (exact_mask[t] || approx_mask[t])) {
+                            per_src_masks[s][t] = 1;
+                        }
+                    }
+                } else {
+                    size_t ts = pviews[p].query_start_token;
+                    size_t te = pviews[p].query_end_token;
+                    if (te > tok_cnt) te = tok_cnt;
+                    for (size_t t = ts; t < te; t++) {
+                        if (query_doc->tokens[t].eligible && (exact_mask[t] || approx_mask[t])) {
+                            per_src_masks[s][t] = 1;
+                        }
                     }
                 }
             }
@@ -776,10 +904,12 @@ static cJSON *build_analytics_core(
 
             const char *primary_pid = NULL;
             cJSON *pids_arr = cJSON_CreateArray();
-            for (size_t p = 0; p < pview_count; p++) {
-                if (pviews[p].query_end_token > first_tok && pviews[p].query_start_token <= last_tok) {
-                    if (!primary_pid) primary_pid = pviews[p].passage_id;
-                    cJSON_AddItemToArray(pids_arr, cJSON_CreateString(pviews[p].passage_id));
+            if (seg_matched > 0) {
+                for (size_t p = 0; p < pview_count; p++) {
+                    if (pviews[p].query_end_token > first_tok && pviews[p].query_start_token <= last_tok) {
+                        if (!primary_pid) primary_pid = pviews[p].passage_id;
+                        cJSON_AddItemToArray(pids_arr, cJSON_CreateString(pviews[p].passage_id));
+                    }
                 }
             }
 
@@ -857,7 +987,7 @@ static cJSON *build_analytics_core(
         double p_pct = (p_elig_words > 0) ? round2(((double)p_matched / (double)p_elig_words) * 100.0) : 0.0;
 
         const char *primary_pid = NULL;
-        if (first_tok < tok_cnt) {
+        if (p_matched > 0 && first_tok < tok_cnt) {
             for (size_t p = 0; p < pview_count; p++) {
                 if (pviews[p].query_end_token > first_tok && pviews[p].query_start_token <= last_tok) {
                     primary_pid = pviews[p].passage_id;
@@ -1027,6 +1157,10 @@ cJSON *st_build_report_analytics_json(
         pviews[i].query_char_end = (size_t)json_num(po, "query_char_end");
         pviews[i].query_page_start = (int)json_num(po, "query_page_start");
         pviews[i].matched_token_count = (size_t)json_num(po, "matched_token_count");
+        if ((size_t)i < analysis->all_passage_count) {
+            pviews[i].aligned_query_positions = analysis->all_passages[i].aligned_query_positions;
+            pviews[i].aligned_count = analysis->all_passages[i].aligned_count;
+        }
         pviews[i].query_excerpt = json_str(po, "query_excerpt", "");
     }
 

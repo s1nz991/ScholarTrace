@@ -57,6 +57,19 @@ int st_build_passage(
 void st_passage_free(StMatchedPassage *p);
 void st_source_match_outcome_free(StSourceMatchOutcome *outcome);
 
+int st_match_exact_passages_for_source_ex(
+    const char *doc_id,
+    const StTokenizedDoc *query_doc,
+    const StTokenizedDoc *source_doc,
+    const StAnchorMatch *anchors,
+    size_t anchor_count,
+    size_t k,
+    size_t min_passage_length,
+    bool exclude_insignificant_matches,
+    size_t min_distinct_meaningful_words,
+    StSourceMatchOutcome *out_outcome
+);
+
 int st_match_exact_passages_for_source(
     const char *doc_id,
     const StTokenizedDoc *query_doc,

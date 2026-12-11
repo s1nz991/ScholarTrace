@@ -1,6 +1,8 @@
 #include "st_lcs.h"
+#include "st_analytics.h"
 #include "st_merge_sort.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -8,7 +10,7 @@
 #define LCS_MAX_ANCHOR_GAP 35
 #define LCS_MAX_DIAGONAL_DRIFT 18
 #define LCS_MAX_WINDOWS_PER_SOURCE 20
-#define LCS_MAX_STEP_GAP 6
+#define LCS_MAX_STEP_GAP 4
 
 typedef struct {
     size_t q_start;
@@ -134,11 +136,169 @@ static int compare_passage_pos(const void *a, const void *b, void *ctx) {
     return 0;
 }
 
+static bool is_sentence_break_between(const StTokenizedDoc *doc, size_t idx_a, size_t idx_b) {
+    if (!doc || !doc->full_text || idx_a >= doc->token_count || idx_b >= doc->token_count || idx_b <= idx_a) {
+        return false;
+    }
+    size_t cs = doc->tokens[idx_a].char_end;
+    size_t ce = doc->tokens[idx_b].char_start;
+    if (ce > doc->full_text_len) ce = doc->full_text_len;
+    if (ce <= cs) return false;
+
+    const char *text = doc->full_text;
+    for (size_t i = cs; i < ce; i++) {
+        char c = text[i];
+        if (c == '\f') return true;
+        if (c == '\n') {
+            size_t j = i + 1;
+            while (j < ce && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r')) j++;
+            if (j < ce && text[j] == '\n') return true;
+        }
+        if (c == '.' || c == '!' || c == '?') {
+            if (c == '.' && i > 0 && i + 1 < doc->full_text_len &&
+                isdigit((unsigned char)text[i - 1]) && isdigit((unsigned char)text[i + 1])) {
+                continue;
+            }
+            /* Ignore single-letter initials / short abbreviations right before '.' */
+            if (c == '.' && i > 0) {
+                size_t ws = i;
+                while (ws > 0 && isalpha((unsigned char)text[ws - 1])) ws--;
+                size_t wlen = i - ws;
+                if (wlen == 1) continue;
+                if (wlen >= 2 && wlen <= 4) {
+                    char lw[8];
+                    for (size_t k = 0; k < wlen; k++) lw[k] = (char)tolower((unsigned char)text[ws + k]);
+                    lw[wlen] = '\0';
+                    if (strcmp(lw, "al") == 0 || strcmp(lw, "fig") == 0 || strcmp(lw, "eq") == 0 ||
+                        strcmp(lw, "sec") == 0 || strcmp(lw, "vol") == 0 || strcmp(lw, "pp") == 0 ||
+                        strcmp(lw, "dr") == 0 || strcmp(lw, "mr") == 0 || strcmp(lw, "vs") == 0 ||
+                        strcmp(lw, "etc") == 0 || strcmp(lw, "proc") == 0 || strcmp(lw, "conf") == 0) {
+                        continue;
+                    }
+                }
+            }
+            size_t j = i + 1;
+            while (j < ce && (text[j] == '"' || text[j] == '\'' || text[j] == ')' || text[j] == ']')) j++;
+            if (j >= ce || isspace((unsigned char)text[j])) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Validate local coherence, meaningful non-stop word overlap, and sentence boundary integrity. */
+static bool validate_modified_subregion(
+    const StTokenizedDoc *query_doc,
+    const StDocPair *pairs,
+    size_t left,
+    size_t right,
+    size_t min_aligned,
+    double min_ratio,
+    bool exclude_insignificant,
+    size_t min_distinct_meaningful
+) {
+    if (right < left) return false;
+    size_t aligned_cnt = right - left + 1;
+    if (aligned_cnt < min_aligned || aligned_cnt < 2) return false;
+
+    size_t q_span = pairs[right].q_idx - pairs[left].q_idx + 1;
+    size_t s_span = pairs[right].s_idx - pairs[left].s_idx + 1;
+    size_t denom = (q_span > s_span) ? q_span : s_span;
+    if (denom == 0 || (((double)aligned_cnt / (double)denom) + 1e-9) < min_ratio) {
+        return false;
+    }
+
+    /* Count distinct and total meaningful non-stop words among ALIGNED query tokens */
+    size_t stack_idx[128];
+    size_t *idx_buf = (aligned_cnt <= 128) ? stack_idx : (size_t *)malloc(aligned_cnt * sizeof(size_t));
+    if (!idx_buf) return false;
+    for (size_t i = 0; i < aligned_cnt; i++) {
+        idx_buf[i] = pairs[left + i].q_idx;
+    }
+    size_t total_meaningful = 0;
+    size_t distinct_meaningful = st_count_distinct_meaningful_indices(
+        query_doc->tokens, query_doc->token_count, idx_buf, aligned_cnt, &total_meaningful
+    );
+    if (idx_buf != stack_idx) free(idx_buf);
+
+    /* Never accept stop-word-only / non-meaningful-only alignments */
+    if (total_meaningful == 0) return false;
+
+    if (!exclude_insignificant) return true;
+
+    size_t req_distinct = (min_distinct_meaningful > ST_DEFAULT_MIN_LCS_DISTINCT_MEANINGFUL_WORDS)
+                              ? min_distinct_meaningful
+                              : ST_DEFAULT_MIN_LCS_DISTINCT_MEANINGFUL_WORDS;
+    if (distinct_meaningful < req_distinct) return false;
+    if (total_meaningful < ST_DEFAULT_MIN_LCS_MEANINGFUL_WORDS) return false;
+    /* At least 35% of aligned tokens must be meaningful non-stop words */
+    if (total_meaningful * 100 < aligned_cnt * 35) return false;
+
+    /* Require a locally coherent core (contiguous exact run >= 4 with >= 2 meaningful words,
+     * OR tight local run >= 5 with step <= 2 and >= 3 meaningful words) so scattered common words fail. */
+    bool has_coherent_core = false;
+    size_t exact_run = 1;
+    size_t exact_run_meaningful = st_is_meaningful_word(query_doc->tokens[pairs[left].q_idx].normalized) ? 1 : 0;
+    size_t tight_run = 1;
+    size_t tight_run_meaningful = exact_run_meaningful;
+
+    /* Also enforce sentence-boundary coherence: if crossing a sentence break, every sentence chunk
+     * inside [left..right] must carry >= 2 aligned meaningful words and cross with tight gap <= 3. */
+    size_t chunk_meaningful = exact_run_meaningful;
+    bool crossed_sentence = false;
+
+    for (size_t i = left + 1; i <= right; i++) {
+        size_t dq = pairs[i].q_idx - pairs[i - 1].q_idx;
+        size_t ds = pairs[i].s_idx - pairs[i - 1].s_idx;
+        bool is_m = st_is_meaningful_word(query_doc->tokens[pairs[i].q_idx].normalized);
+
+        if (is_sentence_break_between(query_doc, pairs[i - 1].q_idx, pairs[i].q_idx)) {
+            if (dq > 3 || ds > 3) return false;
+            if (chunk_meaningful < 2) return false;
+            crossed_sentence = true;
+            chunk_meaningful = is_m ? 1 : 0;
+        } else {
+            if (is_m) chunk_meaningful++;
+        }
+
+        if (dq == 1 && ds == 1) {
+            exact_run++;
+            if (is_m) exact_run_meaningful++;
+        } else {
+            exact_run = 1;
+            exact_run_meaningful = is_m ? 1 : 0;
+        }
+        if (exact_run >= 4 && exact_run_meaningful >= 2) {
+            has_coherent_core = true;
+        }
+
+        if (dq <= 2 && ds <= 2) {
+            tight_run++;
+            if (is_m) tight_run_meaningful++;
+        } else {
+            tight_run = 1;
+            tight_run_meaningful = is_m ? 1 : 0;
+        }
+        if (tight_run >= 5 && tight_run_meaningful >= 3) {
+            has_coherent_core = true;
+        }
+    }
+
+    if (crossed_sentence && chunk_meaningful < 2) return false;
+    if (!has_coherent_core) return false;
+
+    return true;
+}
+
 static bool find_dense_subregion(
+    const StTokenizedDoc *query_doc,
     const StDocPair *pairs,
     size_t m,
     size_t min_aligned,
     double min_ratio,
+    bool exclude_insignificant,
+    size_t min_distinct_meaningful,
     size_t *out_left,
     size_t *out_right
 ) {
@@ -165,10 +325,15 @@ static bool find_dense_subregion(
                 for (size_t right = run_end; right >= left + min_aligned - 1; right--) {
                     size_t aligned_cnt = right - left + 1;
                     if (aligned_cnt <= best_count) break;
-                    size_t q_span = pairs[right].q_idx - pairs[left].q_idx + 1;
-                    size_t s_span = pairs[right].s_idx - pairs[left].s_idx + 1;
-                    size_t denom = (q_span > s_span) ? q_span : s_span;
-                    if (denom > 0 && ((double)aligned_cnt / (double)denom) >= min_ratio) {
+                    if (validate_modified_subregion(
+                            query_doc,
+                            pairs,
+                            left,
+                            right,
+                            min_aligned,
+                            min_ratio,
+                            exclude_insignificant,
+                            min_distinct_meaningful)) {
                         best_count = aligned_cnt;
                         best_l = left;
                         best_r = right;
@@ -189,7 +354,7 @@ static bool find_dense_subregion(
     return found;
 }
 
-int st_find_modified_passages_for_source(
+int st_find_modified_passages_for_source_ex(
     const char *doc_id,
     const StTokenizedDoc *query_doc,
     const StTokenizedDoc *source_doc,
@@ -199,8 +364,11 @@ int st_find_modified_passages_for_source(
     size_t exact_passage_count,
     size_t k,
     size_t min_passage_length,
+    size_t min_modified_passage_length,
     size_t max_window_tokens,
     double min_alignment_ratio,
+    bool exclude_insignificant_matches,
+    size_t min_distinct_meaningful_words,
     StMatchedPassage **out_modified,
     size_t *out_modified_count
 ) {
@@ -212,6 +380,15 @@ int st_find_modified_passages_for_source(
         query_doc->token_count == 0 || source_doc->token_count == 0) {
         return 0;
     }
+
+    size_t eff_min_mod = min_passage_length;
+    if (exclude_insignificant_matches) {
+        size_t mod_floor = (min_modified_passage_length > 0)
+                               ? min_modified_passage_length
+                               : ST_DEFAULT_MIN_LCS_PASSAGE_LEN;
+        if (eff_min_mod < mod_floor) eff_min_mod = mod_floor;
+    }
+    if (eff_min_mod < 3) eff_min_mod = 3;
 
     /* Mark query token indices already covered by exact matches for this source */
     unsigned char *exact_mask = (unsigned char *)calloc(query_doc->token_count, 1);
@@ -369,11 +546,11 @@ int st_find_modified_passages_for_source(
                 s_len++;
             }
         }
-        if (q_len < min_passage_length || s_len < min_passage_length) continue;
+        if (q_len < eff_min_mod || s_len < eff_min_mod) continue;
 
         StLCSResult lcs;
         if (st_compute_token_lcs(q_words, q_len, s_words, s_len, &lcs) != 0) continue;
-        if (lcs.length < min_passage_length) {
+        if (lcs.length < eff_min_mod) {
             st_lcs_result_free(&lcs);
             continue;
         }
@@ -384,7 +561,17 @@ int st_find_modified_passages_for_source(
         }
 
         size_t dl = 0, dr = 0;
-        bool has_dense = find_dense_subregion(doc_pairs, lcs.length, min_passage_length, min_alignment_ratio, &dl, &dr);
+        bool has_dense = find_dense_subregion(
+            query_doc,
+            doc_pairs,
+            lcs.length,
+            eff_min_mod,
+            min_alignment_ratio,
+            exclude_insignificant_matches,
+            min_distinct_meaningful_words,
+            &dl,
+            &dr
+        );
         st_lcs_result_free(&lcs);
         if (!has_dense) continue;
 
@@ -400,10 +587,18 @@ int st_find_modified_passages_for_source(
         if (aligned_cnt == q_span && q_span == s_span) continue;
 
         size_t new_aligned = 0;
+        size_t new_meaningful = 0;
         for (size_t i = dl; i <= dr; i++) {
-            if (!exact_mask[doc_pairs[i].q_idx]) new_aligned++;
+            size_t qi = doc_pairs[i].q_idx;
+            if (!exact_mask[qi]) {
+                new_aligned++;
+                if (st_is_meaningful_word(query_doc->tokens[qi].normalized)) {
+                    new_meaningful++;
+                }
+            }
         }
         if (new_aligned < 3) continue;
+        if (exclude_insignificant_matches && new_meaningful < 2) continue;
 
         /* Deduplicate overlapping modified passages within the same source */
         bool overlaps = false;
@@ -468,4 +663,39 @@ int st_find_modified_passages_for_source(
     *out_modified = results;
     *out_modified_count = res_count;
     return 0;
+}
+
+int st_find_modified_passages_for_source(
+    const char *doc_id,
+    const StTokenizedDoc *query_doc,
+    const StTokenizedDoc *source_doc,
+    const StAnchorMatch *verified_anchors,
+    size_t verified_anchor_count,
+    const StMatchedPassage *exact_passages,
+    size_t exact_passage_count,
+    size_t k,
+    size_t min_passage_length,
+    size_t max_window_tokens,
+    double min_alignment_ratio,
+    StMatchedPassage **out_modified,
+    size_t *out_modified_count
+) {
+    return st_find_modified_passages_for_source_ex(
+        doc_id,
+        query_doc,
+        source_doc,
+        verified_anchors,
+        verified_anchor_count,
+        exact_passages,
+        exact_passage_count,
+        k,
+        min_passage_length,
+        ST_DEFAULT_MIN_LCS_PASSAGE_LEN,
+        max_window_tokens,
+        min_alignment_ratio,
+        true,
+        ST_DEFAULT_MIN_LCS_DISTINCT_MEANINGFUL_WORDS,
+        out_modified,
+        out_modified_count
+    );
 }

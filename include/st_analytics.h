@@ -14,8 +14,28 @@ typedef struct {
     double percent;
 } StWordFreqEntry;
 
-/* Stop-word lookup using sorted static table + binary search (O(log S)). */
+/* Case-insensitive stop-word lookup using sorted static table + binary search (O(log S)). */
 bool st_is_stop_word(const char *normalized_word);
+
+/* Returns true iff word has >= 2 chars, at least one letter, is not purely numeric, and is not a stop word. */
+bool st_is_meaningful_word(const char *word);
+
+/* Count distinct meaningful non-stop words in tokens[start..end). Optionally outputs total meaningful count. */
+size_t st_count_distinct_meaningful_range(
+    const StToken *tokens,
+    size_t start,
+    size_t end,
+    size_t *out_total_meaningful
+);
+
+/* Count distinct meaningful non-stop words across arbitrary token indices. Optionally outputs total meaningful count. */
+size_t st_count_distinct_meaningful_indices(
+    const StToken *tokens,
+    size_t token_count,
+    const size_t *indices,
+    size_t index_count,
+    size_t *out_total_meaningful
+);
 
 /* Count normalized word frequencies using a custom separate-chaining hash table,
  * then sort descending by count (tie-breaking lexicographically) via st_merge_sort.

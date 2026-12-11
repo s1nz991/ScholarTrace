@@ -50,6 +50,7 @@ export default function DashboardPage({
   const [w, setW] = useState(4);
   const [minPassageLength, setMinPassageLength] = useState(8);
   const [enableLcs, setEnableLcs] = useState(true);
+  const [excludeInsignificantMatches, setExcludeInsignificantMatches] = useState(true);
   const [excludeBibliography, setExcludeBibliography] = useState(false);
   const [excludeQuotes, setExcludeQuotes] = useState(false);
 
@@ -130,6 +131,7 @@ export default function DashboardPage({
     formData.append('w', String(w));
     formData.append('min_passage_length', String(minPassageLength));
     formData.append('enable_lcs', String(enableLcs));
+    formData.append('exclude_insignificant_matches', String(excludeInsignificantMatches));
     formData.append('exclude_bibliography', String(excludeBibliography));
     formData.append('exclude_quotes', String(excludeQuotes));
 
@@ -451,6 +453,14 @@ export default function DashboardPage({
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
+                      checked={excludeInsignificantMatches}
+                      onChange={(e) => setExcludeInsignificantMatches(e.target.checked)}
+                    />
+                    Exclude insignificant matches (stop words &amp; short boilerplate)
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
                       checked={excludeBibliography}
                       onChange={(e) => setExcludeBibliography(e.target.checked)}
                     />
@@ -464,6 +474,21 @@ export default function DashboardPage({
                     />
                     Exclude quoted text
                   </label>
+                </div>
+
+                <div style={{ marginTop: 12, maxWidth: 260 }}>
+                  <label className="form-label" htmlFor="param-minlen">
+                    Minimum matching passage length (words)
+                  </label>
+                  <input
+                    id="param-minlen"
+                    type="number"
+                    min={3}
+                    max={50}
+                    className="input"
+                    value={minPassageLength}
+                    onChange={(e) => setMinPassageLength(Number(e.target.value))}
+                  />
                 </div>
 
                 {analysisMode === 'online_assisted' && (
@@ -554,20 +579,6 @@ export default function DashboardPage({
                           className="input"
                           value={w}
                           onChange={(e) => setW(Number(e.target.value))}
-                        />
-                      </div>
-                      <div>
-                        <label className="form-label" htmlFor="param-minlen">
-                          Minimum passage words
-                        </label>
-                        <input
-                          id="param-minlen"
-                          type="number"
-                          min={3}
-                          max={50}
-                          className="input"
-                          value={minPassageLength}
-                          onChange={(e) => setMinPassageLength(Number(e.target.value))}
                         />
                       </div>
                     </div>

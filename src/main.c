@@ -48,7 +48,7 @@ static void print_usage(const char *prog) {
             "Usage:\n"
             "  %s serve [--port 8080] [--db data/scholartrace.db] [--web web]\n"
             "  %s analyze <file|text> [--text] [--title T] [--db DB] [--k 5] [--w 4] [--min-len 8]\n"
-            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes]\n"
+            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes] [--include-insignificant]\n"
             "                          [--online --consent [--max-queries 4] [--max-downloads 5] [--timeout 60]]\n"
             "                          [--json out.json]\n"
             "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref|core|europe_pmc]\n"
@@ -324,8 +324,10 @@ int main(int argc, char **argv) {
             cfg.w = atoi(find_opt(argc, argv, "--w", "4"));
             cfg.min_passage_length = atoi(find_opt(argc, argv, "--min-len", "8"));
             cfg.enable_lcs = !has_flag(argc, argv, "--no-lcs");
+            cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
             cfg.exclude_bibliography = has_flag(argc, argv, "--exclude-bib");
             cfg.exclude_quotes = has_flag(argc, argv, "--exclude-quotes");
+            cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
             const char *sub_title = find_opt(argc, argv, "--title", is_text ? "CLI Text Submission" : input);
             const char *json_out = find_opt(argc, argv, "--json", NULL);
             bool online_mode = has_flag(argc, argv, "--online");
@@ -449,6 +451,7 @@ int main(int argc, char **argv) {
             cfg.w = atoi(find_opt(argc, argv, "--w", "4"));
             cfg.min_passage_length = atoi(find_opt(argc, argv, "--min-len", "8"));
             cfg.enable_lcs = !has_flag(argc, argv, "--no-lcs");
+            cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
 
             StTokenizedDoc qdoc;
             if (st_tokenize_text(argv[2], "trace_input", false, false, &qdoc) != 0 || qdoc.eligible_token_count == 0) {

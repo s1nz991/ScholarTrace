@@ -245,6 +245,7 @@ cJSON *st_create_and_save_report_ex(
     cJSON *excl = cJSON_AddObjectToObject(root, "exclusions");
     cJSON_AddBoolToObject(excl, "exclude_bibliography", analysis->config.exclude_bibliography);
     cJSON_AddBoolToObject(excl, "exclude_quotes", analysis->config.exclude_quotes);
+    cJSON_AddBoolToObject(excl, "exclude_insignificant_matches", analysis->config.exclude_insignificant_matches);
     cJSON_AddNumberToObject(excl, "excluded_bibliography_tokens", (double)analysis->excluded_bib_tokens);
     cJSON_AddNumberToObject(excl, "excluded_quote_tokens", (double)analysis->excluded_quote_tokens);
 
@@ -252,6 +253,10 @@ cJSON *st_create_and_save_report_ex(
     cJSON_AddNumberToObject(metrics, "k", analysis->config.k);
     cJSON_AddNumberToObject(metrics, "w", analysis->config.w);
     cJSON_AddNumberToObject(metrics, "min_passage_length", analysis->config.min_passage_length);
+    cJSON_AddNumberToObject(metrics, "min_modified_passage_length", analysis->config.min_modified_passage_length);
+    cJSON_AddNumberToObject(metrics, "min_lcs_ratio", analysis->config.min_lcs_ratio);
+    cJSON_AddNumberToObject(metrics, "min_distinct_meaningful_words", analysis->config.min_distinct_meaningful_words);
+    cJSON_AddBoolToObject(metrics, "exclude_insignificant_matches", analysis->config.exclude_insignificant_matches);
     cJSON_AddBoolToObject(metrics, "enable_lcs", analysis->config.enable_lcs);
     cJSON_AddNumberToObject(metrics, "query_fingerprint_count", (double)analysis->query_fingerprint_count);
     cJSON_AddNumberToObject(metrics, "candidate_doc_count", (double)analysis->candidate_doc_count);

@@ -8,8 +8,12 @@
 #define ST_DEFAULT_K 5
 #define ST_DEFAULT_W 4
 #define ST_DEFAULT_MIN_PASSAGE_LEN 8
+#define ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS 4
 #define ST_DEFAULT_MAX_LCS_WINDOW 120
-#define ST_DEFAULT_MIN_LCS_RATIO 0.55
+#define ST_DEFAULT_MIN_LCS_PASSAGE_LEN 12
+#define ST_DEFAULT_MIN_LCS_RATIO 0.80
+#define ST_DEFAULT_MIN_LCS_DISTINCT_MEANINGFUL_WORDS 5
+#define ST_DEFAULT_MIN_LCS_MEANINGFUL_WORDS 6
 
 /* 61-bit Mersenne prime: 2^61 - 1 = 2305843009213693951 (fits in signed 64-bit SQLite INTEGER) */
 #define ST_HASH_MOD ((UINT64_C(1) << 61) - UINT64_C(1))
@@ -97,6 +101,9 @@ typedef struct {
     double min_lcs_ratio;
     bool exclude_bibliography;
     bool exclude_quotes;
+    bool exclude_insignificant_matches;
+    int min_distinct_meaningful_words;
+    int min_modified_passage_length;
 } StAnalysisConfig;
 
 static inline StAnalysisConfig st_default_config(void) {
@@ -109,6 +116,9 @@ static inline StAnalysisConfig st_default_config(void) {
     cfg.min_lcs_ratio = ST_DEFAULT_MIN_LCS_RATIO;
     cfg.exclude_bibliography = false;
     cfg.exclude_quotes = false;
+    cfg.exclude_insignificant_matches = true;
+    cfg.min_distinct_meaningful_words = ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS;
+    cfg.min_modified_passage_length = ST_DEFAULT_MIN_LCS_PASSAGE_LEN;
     return cfg;
 }
 

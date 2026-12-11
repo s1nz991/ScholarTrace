@@ -155,7 +155,7 @@ int st_analyze_document(
         if (!ref_doc) continue;
 
         StSourceMatchOutcome exact_out;
-        if (st_match_exact_passages_for_source(
+        if (st_match_exact_passages_for_source_ex(
                 cand->doc_id,
                 query_doc,
                 ref_doc,
@@ -163,6 +163,8 @@ int st_analyze_document(
                 cand->count,
                 (size_t)cfg.k,
                 (size_t)cfg.min_passage_length,
+                cfg.exclude_insignificant_matches,
+                (size_t)cfg.min_distinct_meaningful_words,
                 &exact_out) != 0) {
             continue;
         }
@@ -171,7 +173,7 @@ int st_analyze_document(
         StMatchedPassage *mod_passages = NULL;
         size_t mod_count = 0;
         if (cfg.enable_lcs && exact_out.verified_anchor_count > 0) {
-            st_find_modified_passages_for_source(
+            st_find_modified_passages_for_source_ex(
                 cand->doc_id,
                 query_doc,
                 ref_doc,
@@ -181,8 +183,11 @@ int st_analyze_document(
                 exact_out.passage_count,
                 (size_t)cfg.k,
                 (size_t)cfg.min_passage_length,
+                (size_t)cfg.min_modified_passage_length,
                 (size_t)cfg.max_lcs_window,
                 cfg.min_lcs_ratio,
+                cfg.exclude_insignificant_matches,
+                (size_t)cfg.min_distinct_meaningful_words,
                 &mod_passages,
                 &mod_count
             );
@@ -395,9 +400,13 @@ cJSON *st_trace_algorithm_pipeline(
     cJSON_AddNumberToObject(params, "k", cfg.k);
     cJSON_AddNumberToObject(params, "w", cfg.w);
     cJSON_AddNumberToObject(params, "min_passage_length", cfg.min_passage_length);
+    cJSON_AddNumberToObject(params, "min_modified_passage_length", cfg.min_modified_passage_length);
+    cJSON_AddNumberToObject(params, "min_lcs_ratio", cfg.min_lcs_ratio);
     cJSON_AddBoolToObject(params, "enable_lcs", cfg.enable_lcs);
     cJSON_AddBoolToObject(params, "exclude_bibliography", cfg.exclude_bibliography);
     cJSON_AddBoolToObject(params, "exclude_quotes", cfg.exclude_quotes);
+    cJSON_AddBoolToObject(params, "exclude_insignificant_matches", cfg.exclude_insignificant_matches);
+    cJSON_AddNumberToObject(params, "min_distinct_meaningful_words", cfg.min_distinct_meaningful_words);
 
     /* Stage 1: Tokenization */
     cJSON *st1 = cJSON_AddObjectToObject(root, "stage_1_tokenization");
@@ -538,9 +547,10 @@ cJSON *st_trace_algorithm_pipeline(
         const char *ptitle = title_lookup ? title_lookup(cand->doc_id, lookup_ctx) : cand->doc_id;
 
         StSourceMatchOutcome out;
-        if (st_match_exact_passages_for_source(
+        if (st_match_exact_passages_for_source_ex(
                 cand->doc_id, query_doc, ref_doc, cand->anchors, cand->count,
-                (size_t)cfg.k, (size_t)cfg.min_passage_length, &out) == 0) {
+                (size_t)cfg.k, (size_t)cfg.min_passage_length,
+                cfg.exclude_insignificant_matches, (size_t)cfg.min_distinct_meaningful_words, &out) == 0) {
             total_verified += out.verified_anchor_count;
             total_rejected += out.rejected_collisions;
             for (size_t i = 0; i < out.passage_count; i++) {
@@ -551,12 +561,14 @@ cJSON *st_trace_algorithm_pipeline(
             if (cfg.enable_lcs && out.verified_anchor_count > 0) {
                 StMatchedPassage *mods = NULL;
                 size_t mcnt = 0;
-                if (st_find_modified_passages_for_source(
+                if (st_find_modified_passages_for_source_ex(
                         cand->doc_id, query_doc, ref_doc,
                         out.verified_anchors, out.verified_anchor_count,
                         out.passages, out.passage_count,
                         (size_t)cfg.k, (size_t)cfg.min_passage_length,
+                        (size_t)cfg.min_modified_passage_length,
                         (size_t)cfg.max_lcs_window, cfg.min_lcs_ratio,
+                        cfg.exclude_insignificant_matches, (size_t)cfg.min_distinct_meaningful_words,
                         &mods, &mcnt) == 0) {
                     for (size_t i = 0; i < mcnt; i++) {
                         append_positions(&approx_pos, &approx_cnt, &approx_cap,

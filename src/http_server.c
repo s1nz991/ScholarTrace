@@ -531,6 +531,7 @@ static int handle_analyze(struct mg_connection *conn, void *cbdata) {
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
     cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
+    cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 
     if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
         cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
@@ -665,6 +666,7 @@ static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata)
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
     cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
+    cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 
     if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
         cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
@@ -944,6 +946,7 @@ static int handle_trace(struct mg_connection *conn, void *cbdata) {
     cJSON *jl = cJSON_GetObjectItemCaseSensitive(req, "enable_lcs");
     cJSON *jb = cJSON_GetObjectItemCaseSensitive(req, "exclude_bibliography");
     cJSON *jq = cJSON_GetObjectItemCaseSensitive(req, "exclude_quotes");
+    cJSON *ji = cJSON_GetObjectItemCaseSensitive(req, "exclude_insignificant_matches");
 
     if (cJSON_IsNumber(jk)) cfg.k = jk->valueint;
     if (cJSON_IsNumber(jw)) cfg.w = jw->valueint;
@@ -951,6 +954,7 @@ static int handle_trace(struct mg_connection *conn, void *cbdata) {
     if (cJSON_IsBool(jl)) cfg.enable_lcs = cJSON_IsTrue(jl);
     if (cJSON_IsBool(jb)) cfg.exclude_bibliography = cJSON_IsTrue(jb);
     if (cJSON_IsBool(jq)) cfg.exclude_quotes = cJSON_IsTrue(jq);
+    if (cJSON_IsBool(ji)) cfg.exclude_insignificant_matches = cJSON_IsTrue(ji);
 
     if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
         cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {

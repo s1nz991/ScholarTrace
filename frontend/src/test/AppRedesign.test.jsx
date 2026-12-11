@@ -85,10 +85,16 @@ describe('ScholarTrace UI Redesign', () => {
     fireEvent.change(textarea, { target: { value: 'One two three four five' } });
     expect(screen.getByTestId('live-word-count')).toHaveTextContent('5 words');
 
-    // Analysis settings collapsed by default, expands with simplified labels
+    // Analysis settings collapsed by default, expands with simplified labels + insignificant-match filter enabled by default
     expect(screen.queryByText('Detect modified passages')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Analysis settings/i }));
     expect(screen.getByText('Detect modified passages')).toBeInTheDocument();
+    expect(
+      screen.getByLabelText(/Exclude insignificant matches/i)
+    ).toBeChecked();
+    expect(
+      screen.getByLabelText(/Minimum matching passage length/i)
+    ).toHaveValue(8);
     fireEvent.click(screen.getByRole('button', { name: /Advanced settings/i }));
     expect(screen.getByLabelText('k-gram size (k)')).toHaveValue(5);
 

@@ -1498,6 +1498,252 @@ static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
     return 0;
 }
 
+/* Test 30: False-positive prevention regression suite (stop words, academic boilerplate, scattered LCS, highlights/analytics agreement) */
+static int test_30_false_positive_stopword_and_coherence_regressions(void) {
+    /* 1. Case-insensitive stop-word recognition & meaningful-word classification */
+    ASSERT_TRUE(st_is_stop_word("the") && st_is_stop_word("The") && st_is_stop_word("THE"), "case-insensitive 'the'");
+    ASSERT_TRUE(st_is_stop_word("a") && st_is_stop_word("A") && st_is_stop_word("An") && st_is_stop_word("AN"), "case-insensitive a/an");
+    ASSERT_TRUE(st_is_stop_word("Is") && st_is_stop_word("ARE") && st_is_stop_word("Where"), "case-insensitive is/are/where");
+    ASSERT_TRUE(st_is_stop_word("AND") && st_is_stop_word("Of") && st_is_stop_word("IN") && st_is_stop_word("To"), "case-insensitive and/of/in/to");
+    ASSERT_TRUE(!st_is_stop_word("Transformer") && !st_is_stop_word("gradient"), "content words are not stop words");
+    ASSERT_TRUE(!st_is_meaningful_word("The") && !st_is_meaningful_word("0.25") && !st_is_meaningful_word("2024") && !st_is_meaningful_word("x"),
+                "stop words, numbers, and single chars are not meaningful");
+    ASSERT_TRUE(st_is_meaningful_word("Transformer") && st_is_meaningful_word("algorithmic"), "real terms are meaningful");
+
+    /* 2. Documents sharing ONLY stop words -> 0% verified similarity */
+    {
+        MemCorpus mc;
+        mem_corpus_init(&mc);
+        mem_corpus_add(
+            &mc,
+            "sw_ref",
+            "The a an is are where and of in to that for with this it on from as by be or "
+            "the a an is are where and of in to which are not only in the of and to a."
+        );
+        StTokenizedDoc q;
+        st_tokenize_text(
+            "The a an is are where and of in to that for with this it on from as by be or "
+            "the a an is are where and of in to which are not only in the of and to a.",
+            "sw_query", false, false, &q
+        );
+        StSimilarityResult res;
+        ASSERT_TRUE(st_analyze_document(&q, mc.idx, mem_lookup, &mc, NULL, &res) == 0, "stopword analysis ok");
+        ASSERT_TRUE(res.overall_similarity_percent == 0.0, "stop-word-only docs produce 0% similarity");
+        ASSERT_TRUE(res.all_passage_count == 0, "stop-word-only docs produce 0 passages");
+        ASSERT_TRUE(res.ranked_source_count == 0, "stop-word-only docs produce 0 ranked sources");
+        st_similarity_result_free(&res);
+        st_tokenized_doc_free(&q);
+        mem_corpus_free(&mc);
+    }
+
+    /* 3. Unrelated documents with common academic boilerplate & numeric tables -> 0% similarity */
+    {
+        MemCorpus mc;
+        mem_corpus_init(&mc);
+        mem_corpus_add(
+            &mc,
+            "acad_ref",
+            "In this paper we show that the gradient of the loss with respect to the input "
+            "is evaluated across 0.00 0.25 0.50 0.75 1.00 where n is the number of samples in the table "
+            "and figure for oceanic salinity transport and coral reef calcification kinetics."
+        );
+        StTokenizedDoc q;
+        st_tokenize_text(
+            "In this paper we show that the gradient of the loss with respect to the "
+            "parameters is reported at 0.00 0.25 0.50 0.75 1.00 where n is the number of samples in the table "
+            "and figure for aerospace turbine blade metallurgy and supersonic nozzle acoustics.",
+            "acad_q", false, false, &q
+        );
+        StSimilarityResult res;
+        ASSERT_TRUE(st_analyze_document(&q, mc.idx, mem_lookup, &mc, NULL, &res) == 0, "acad analysis ok");
+        ASSERT_TRUE(res.overall_similarity_percent == 0.0, "unrelated docs with academic boilerplate produce 0%");
+        ASSERT_TRUE(res.all_passage_count == 0, "no insignificant boilerplate highlights");
+        st_similarity_result_free(&res);
+        st_tokenized_doc_free(&q);
+        mem_corpus_free(&mc);
+    }
+
+    /* 4. Scattered common words across unrelated sentences must NOT be accepted by LCS */
+    {
+        MemCorpus mc;
+        mem_corpus_init(&mc);
+        mem_corpus_add(
+            &mc,
+            "scat_ref",
+            "The volcanic basalt is formed in a deep magma chamber where the pressure and heat of the crust are high. "
+            "In this paper we introduce a new parameterization of the tectonic plates to study seismic waves. "
+            "Where an ocean trench is near a ridge, the flow of sediment in the basin is slow and steady."
+        );
+        StTokenizedDoc q;
+        st_tokenize_text(
+            "The monetary policy is adjusted in a central bank committee where the inflation and growth of the economy are weak. "
+            "In this paper we introduce a new parameterization of the fiscal budget to forecast bond yields. "
+            "Where an equity market is near a peak, the flow of capital in the sector is slow and volatile.",
+            "scat_q", false, false, &q
+        );
+        StSimilarityResult res;
+        ASSERT_TRUE(st_analyze_document(&q, mc.idx, mem_lookup, &mc, NULL, &res) == 0, "scattered analysis ok");
+        ASSERT_TRUE(res.overall_similarity_percent == 0.0, "scattered common words across unrelated sentences yield 0%");
+        ASSERT_TRUE(res.all_passage_count == 0, "LCS rejects scattered common words");
+        st_similarity_result_free(&res);
+        st_tokenized_doc_free(&q);
+        mem_corpus_free(&mc);
+    }
+
+    /* 5. Identical research paper retains 100% similarity AND preserves stop words & offsets */
+    {
+        const char *paper =
+            "Abstract\n\n"
+            "Modern distributed databases rely on consensus protocols and deterministic write-ahead logging "
+            "to guarantee linearizable durability across geographically replicated storage nodes.\n\n"
+            "Methodology\n\n"
+            "We formulate a quorum-based replication protocol in which every state mutation is committed "
+            "after receiving cryptographic acknowledgments from a majority of active replicas in the cluster. "
+            "The protocol preserves stop words such as the, of, in, and, to inside verified passages without "
+            "altering original character offsets or document structure.\n\n"
+            "Experiments\n\n"
+            "Benchmarks across twelve availability zones demonstrate sub-millisecond median commit latency "
+            "and sustained throughput exceeding eighty thousand transactions per second under network partitions.";
+
+        MemCorpus mc;
+        mem_corpus_init(&mc);
+        mem_corpus_add(&mc, "full_paper", paper);
+
+        StTokenizedDoc q;
+        st_tokenize_text(paper, "full_paper_q", false, false, &q);
+        StSimilarityResult res;
+        ASSERT_TRUE(st_analyze_document(&q, mc.idx, mem_lookup, &mc, NULL, &res) == 0, "full paper ok");
+        ASSERT_TRUE(res.overall_similarity_percent == 100.0, "identical paper retains 100% similarity");
+        ASSERT_TRUE(res.exact_similarity_percent == 100.0, "identical paper retains 100% exact");
+        ASSERT_TRUE(res.all_passage_count >= 1, "verified passage present");
+        ASSERT_TRUE(strstr(res.all_passages[0].query_excerpt, " in the cluster.") != NULL,
+                    "stop words preserved inside verified copied passage");
+        ASSERT_TRUE(strncmp(q.full_text + res.all_passages[0].query_char_start,
+                            res.all_passages[0].query_excerpt,
+                            res.all_passages[0].query_char_end - res.all_passages[0].query_char_start) == 0,
+                    "original character offsets preserved");
+        st_similarity_result_free(&res);
+        st_tokenized_doc_free(&q);
+        mem_corpus_free(&mc);
+    }
+
+    /* 6. Report highlights, source percentages, paragraph analytics, and heatmaps must agree
+     *    across exact copy, lightly modified copy, and original boilerplate paragraph */
+    {
+        char db_path[] = "/tmp/st_test_fp_agree_XXXXXX";
+        int fd = mkstemp(db_path);
+        ASSERT_TRUE(fd >= 0, "mkstemp");
+        close(fd);
+        unlink(db_path);
+
+        char err[256] = {0};
+        StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_fp", 5, 4, err, sizeof(err));
+        ASSERT_TRUE(repo != NULL, err);
+
+        const char *ref_doc =
+            "Quantum error correction codes encode logical qubits into entangled physical states so that "
+            "syndromes can identify local bit-flip and phase-flip noise without collapsing encoded information.\n\n"
+            "Surface code architectures arrange superconducting transmon qubits on a planar two-dimensional "
+            "lattice where stabilizer measurements detect parity violations across adjacent plaquettes during "
+            "each fault-tolerant cycle.\n\n"
+            "In this paper we show that the value of the number of samples in the table is 0.00 0.25 0.50 0.75.";
+
+        StParsedDoc pref;
+        ASSERT_TRUE(st_parse_plain_text(ref_doc, strlen(ref_doc), &pref, err, sizeof(err)) == 0, "parse ref");
+        char pid[64] = {0};
+        ASSERT_TRUE(st_repo_add_paper(repo, &pref, "Quantum Codes Reference", "Q. Physicist", 1, 2025,
+                                      NULL, NULL, NULL, "uploaded_reference", "qec.txt", NULL, NULL,
+                                      pid, sizeof(pid), err, sizeof(err)) == 0, "add ref");
+        st_parsed_doc_free(&pref);
+
+        const char *submission =
+            /* Para 1: identical meaningful copied paragraph */
+            "Quantum error correction codes encode logical qubits into entangled physical states so that "
+            "syndromes can identify local bit-flip and phase-flip noise without collapsing encoded information.\n\n"
+            /* Para 2: lightly modified copied paragraph (>= 12 aligned words, >= 80% ratio, no 8-word exact run) */
+            "Surface code architectures arrange cryogenic transmon qubits on a planar two-dimensional "
+            "grid where stabilizer measurements detect parity errors across neighboring plaquettes during "
+            "each fault-tolerant cycle.\n\n"
+            /* Para 3: original paragraph with shared stop words + numeric boilerplate only */
+            "Marine phytoplankton communities regulate coastal carbon sequestration across seasonal upwelling zones. "
+            "In this paper we show that the value of the number of samples in the table is 0.00 0.25 0.50 0.75.";
+
+        StTokenizedDoc qdoc;
+        st_tokenize_text(submission, "sub_agree", false, false, &qdoc);
+        StSimilarityResult analysis;
+        ASSERT_TRUE(st_analyze_document(&qdoc, st_repo_get_index(repo), st_repo_doc_lookup_cb, repo, NULL, &analysis) == 0, "analyze ok");
+        ASSERT_TRUE(analysis.exact_similarity_percent > 20.0, "identical paragraph detected as exact");
+        ASSERT_TRUE(analysis.additional_approx_similarity_percent > 15.0, "lightly modified paragraph detected via LCS");
+
+        cJSON *rep = st_create_and_save_report(repo, "Agreement Verification", "txt", &qdoc, &analysis);
+        ASSERT_TRUE(rep != NULL, "report created");
+
+        const cJSON *sum = cJSON_GetObjectItemCaseSensitive(rep, "summary");
+        const cJSON *ana = cJSON_GetObjectItemCaseSensitive(rep, "analytics");
+        const cJSON *dist = cJSON_GetObjectItemCaseSensitive(ana, "similarity_distribution");
+        const cJSON *sc = cJSON_GetObjectItemCaseSensitive(ana, "source_contributions");
+        const cJSON *paras = cJSON_GetObjectItemCaseSensitive(ana, "paragraphs");
+        const cJSON *hmap = cJSON_GetObjectItemCaseSensitive(ana, "heatmap_segments");
+        const cJSON *segs = cJSON_GetObjectItemCaseSensitive(rep, "highlight_segments");
+
+        double overall = cJSON_GetObjectItemCaseSensitive(sum, "overall_similarity_percent")->valuedouble;
+        size_t total_matched = (size_t)cJSON_GetObjectItemCaseSensitive(sum, "unique_total_matched_tokens")->valuedouble;
+        size_t exact_matched = (size_t)cJSON_GetObjectItemCaseSensitive(sum, "unique_exact_matched_tokens")->valuedouble;
+        size_t mod_matched = (size_t)cJSON_GetObjectItemCaseSensitive(sum, "unique_additional_approx_tokens")->valuedouble;
+
+        ASSERT_TRUE(fabs(overall - cJSON_GetObjectItemCaseSensitive(sc, "overall_deduplicated_percent")->valuedouble) < 0.01,
+                    "source_contributions deduplicated % matches summary overall %");
+        ASSERT_TRUE((size_t)cJSON_GetObjectItemCaseSensitive(dist, "exact_tokens")->valuedouble == exact_matched,
+                    "distribution exact_tokens agrees with summary");
+        ASSERT_TRUE((size_t)cJSON_GetObjectItemCaseSensitive(dist, "modified_tokens")->valuedouble == mod_matched,
+                    "distribution modified_tokens agrees with summary");
+
+        /* Sum of heatmap matched_words must equal summary unique_total_matched_tokens */
+        size_t hmap_sum = 0;
+        int hn = cJSON_GetArraySize(hmap);
+        for (int i = 0; i < hn; i++) {
+            hmap_sum += (size_t)cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(hmap, i), "matched_words")->valuedouble;
+        }
+        ASSERT_TRUE(hmap_sum == total_matched, "heatmap matched_words sum equals summary total matched");
+
+        /* Paragraph analytics must agree: P1 == 100%, P2 > 75%, P3 == 0%, and sum == total_matched */
+        ASSERT_TRUE(cJSON_GetArraySize(paras) == 3, "3 paragraphs detected");
+        const cJSON *p1 = cJSON_GetArrayItem(paras, 0);
+        const cJSON *p2 = cJSON_GetArrayItem(paras, 1);
+        const cJSON *p3 = cJSON_GetArrayItem(paras, 2);
+        ASSERT_TRUE(fabs(cJSON_GetObjectItemCaseSensitive(p1, "similarity_percent")->valuedouble - 100.0) < 0.01, "P1 == 100%");
+        ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(p2, "similarity_percent")->valuedouble >= 75.0, "P2 >= 75% (modified)");
+        ASSERT_TRUE(cJSON_GetObjectItemCaseSensitive(p3, "similarity_percent")->valuedouble == 0.0, "P3 == 0% (boilerplate ignored)");
+        ASSERT_TRUE(cJSON_IsNull(cJSON_GetObjectItemCaseSensitive(p3, "primary_passage_id")), "P3 has null primary_passage_id");
+
+        size_t para_sum = 0;
+        for (int i = 0; i < 3; i++) {
+            para_sum += (size_t)cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(paras, i), "matched_words")->valuedouble;
+        }
+        ASSERT_TRUE(para_sum == total_matched, "paragraph matched_words sum equals summary total matched");
+
+        /* No highlighted segment may overlap Paragraph 3 (char_start .. char_end) */
+        size_t p3_cs = (size_t)cJSON_GetObjectItemCaseSensitive(p3, "char_start")->valuedouble;
+        int sn = cJSON_GetArraySize(segs);
+        for (int i = 0; i < sn; i++) {
+            const cJSON *seg = cJSON_GetArrayItem(segs, i);
+            const cJSON *prim = cJSON_GetObjectItemCaseSensitive(seg, "primary_passage_id");
+            if (cJSON_IsString(prim)) {
+                size_t se = (size_t)cJSON_GetObjectItemCaseSensitive(seg, "end")->valuedouble;
+                ASSERT_TRUE(se <= p3_cs, "no highlight overlaps original/boilerplate paragraph 3");
+            }
+        }
+
+        cJSON_Delete(rep);
+        st_similarity_result_free(&analysis);
+        st_tokenized_doc_free(&qdoc);
+        st_repo_close(repo);
+        unlink(db_path);
+    }
+
+    return 0;
+}
+
 int main(void) {
     printf("=== ScholarTrace ISO C17 Automated Test Suite ===\n");
     RUN_TEST(test_01_identical_documents);
@@ -1525,6 +1771,7 @@ int main(void) {
     RUN_TEST(test_27_online_consent_cancellation_and_offline_regression);
     RUN_TEST(test_28_core_and_europe_pmc_parsers_and_jats_xml);
     RUN_TEST(test_29_lru_bounded_cache_checkpoints_and_thread_safety);
+    RUN_TEST(test_30_false_positive_stopword_and_coherence_regressions);
 
     printf("------------------------------------------------\n");
     printf("C17 Test Results: %d passed, %d failed (total %d)\n", g_passed, g_failed, g_passed + g_failed);
