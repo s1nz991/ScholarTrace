@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ScholarTrace">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#243E35"/>
+      <stop offset="100%" stop-color="#172A23"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6DB598"/>
+      <stop offset="100%" stop-color="#3F8F6E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile matching ScholarTrace forest-green palette -->
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)"/>
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="none" stroke="#3B5F52" stroke-width="2"/>
+
+  <!-- Academic paper sheet -->
+  <path d="M32 24 H72 L88 40 V98 C88 101.3 85.3 104 82 104 H32 C28.7 104 26 101.3 26 98 V30 C26 26.7 28.7 24 32 24 Z"
+        fill="#FAFAFA"/>
+  <!-- Folded corner -->
+  <path d="M72 24 V36 C72 38.2 73.8 40 76 40 H88 Z" fill="#D4E2DC"/>
+
+  <!-- Document text lines (with highlighted matched passage bars) -->
+  <rect x="36" y="40" width="28" height="5" rx="2.5" fill="#243E35" opacity="0.85"/>
+  <rect x="36" y="51" width="42" height="4.5" rx="2.25" fill="#C4D3CD"/>
+  <rect x="36" y="61" width="38" height="5" rx="2.5" fill="url(#accent)"/>
+  <rect x="36" y="71" width="32" height="4.5" rx="2.25" fill="#C4D3CD"/>
+  <rect x="36" y="81" width="24" height="5" rx="2.5" fill="url(#accent)" opacity="0.8"/>
+
+  <!-- Magnifying trace lens -->
+  <circle cx="84" cy="82" r="20" fill="#1B3028" stroke="#FAFAFA" stroke-width="4.5"/>
+  <circle cx="84" cy="82" r="12" fill="#EEF3F1" stroke="#3F8F6E" stroke-width="3"/>
+  <!-- Verification checkmark inside lens -->
+  <path d="M78.5 82 L82.3 86 L90 77.5" fill="none" stroke="#243E35" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Handle -->
+  <line x1="98.5" y1="96.5" x2="109" y2="107" stroke="#FAFAFA" stroke-width="6.5" stroke-linecap="round"/>
+  <line x1="98.5" y1="96.5" x2="109" y2="107" stroke="#6DB598" stroke-width="3" stroke-linecap="round"/>
+</svg>

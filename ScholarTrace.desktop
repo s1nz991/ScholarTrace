@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=ScholarTrace
+GenericName=Academic Similarity Analyzer
+Comment=Academic paper similarity detection, discovery, and report analytics
+Exec=/home/siddharthg/ScholarTrace/launch.sh
+Path=/home/siddharthg/ScholarTrace
+Icon=/home/siddharthg/ScholarTrace/assets/scholartrace.svg
+Terminal=false
+Categories=Education;Science;Office;Utility;
+Keywords=plagiarism;similarity;academic;research;papers;openalex;pdf;
+StartupNotify=true
+StartupWMClass=ScholarTrace
