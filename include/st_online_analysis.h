@@ -11,11 +11,11 @@
 
 typedef struct {
     bool consent_external_search;
-    int max_queries;              /* 0 = config default (4), clamped 1..8 */
-    int max_candidates_per_query; /* 0 = config default (6), clamped 1..15 */
-    int max_downloads;            /* 0 = config default (5), clamped 1..12 */
-    int timeout_sec;              /* 0 = config default (60), clamped 5..180 */
-    const char *provider_filter;  /* NULL or "all" | "openalex" | "arxiv" | "crossref" */
+    int max_queries;              /* 0 = config default (6), clamped 1..8 */
+    int max_candidates_per_query; /* 0 = config default (10), clamped 1..15 */
+    int max_downloads;            /* 0 = config default (12), clamped 1..12 */
+    int timeout_sec;              /* 0 = config default (120), clamped 5..180 */
+    const char *provider_filter;  /* NULL/"auto" or a specific provider, including "all" */
 } StOnlineAnalysisOptions;
 
 /* Extract a bounded set of short academic search queries (keyword + distinctive passage phrases)

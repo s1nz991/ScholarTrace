@@ -1744,6 +1744,39 @@ static int test_30_false_positive_stopword_and_coherence_regressions(void) {
     return 0;
 }
 
+/* Windows CRLF, IEEE-style heading, and DOI-assisted discovery regression. */
+static int test_31_windows_bibliography_and_citation_queries(void) {
+    const char *body =
+        "Electronic chemosensor arrays quantify volatile molecular responses across experimental "
+        "conditions. Calibrated microscopy measurements characterize thermal diffusion and "
+        "independent sampling under controlled laboratory environments. "
+        "Cross validation assesses descriptor stability and classification accuracy.\r\n\r\n"
+        "VII. REFERENCES\r\n"
+        "[1] Genetic Algorithms in Search, Optimization, and Machine Learning. DOI: 10.1234/example.2024.\r\n"
+        "[2] Bibliographyonly Bibliographyonly Bibliographyonly Bibliographyonly 10.1234/example.2024.\r\n"
+        "[3] Another citation DOI: 10.5678/sample-2025.\r\n";
+    StTokenizedDoc td;
+    StAnalysisConfig cfg = st_default_config();
+    ASSERT_TRUE(cfg.exclude_bibliography, "bibliography excluded by default");
+    ASSERT_TRUE(st_tokenize_text(body, "windows-ref", cfg.exclude_bibliography, false, &td) == 0,
+                "Windows-style text tokenized");
+    ASSERT_TRUE(td.excluded_bib_count > 10, "Roman-numbered CRLF bibliography excluded");
+    char **queries = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(st_generate_search_queries(&td, 6, &queries, &count) == 0, "citation query generation");
+    ASSERT_TRUE(count <= 6, "query budget preserved");
+    size_t first = 0, second = 0;
+    for (size_t i = 0; i < count; i++) {
+        ASSERT_TRUE(strstr(queries[i], "bibliographyonly") == NULL, "reference words excluded from keyword search");
+        if (strcmp(queries[i], "10.1234/example.2024") == 0) first++;
+        if (strcmp(queries[i], "10.5678/sample-2025") == 0) second++;
+    }
+    ASSERT_TRUE(first == 1 && second == 1, "unique DOI queries extracted without punctuation");
+    st_free_search_queries(queries, count);
+    st_tokenized_doc_free(&td);
+    return 0;
+}
+
 int main(void) {
     printf("=== ScholarTrace ISO C17 Automated Test Suite ===\n");
     RUN_TEST(test_01_identical_documents);
@@ -1772,6 +1805,7 @@ int main(void) {
     RUN_TEST(test_28_core_and_europe_pmc_parsers_and_jats_xml);
     RUN_TEST(test_29_lru_bounded_cache_checkpoints_and_thread_safety);
     RUN_TEST(test_30_false_positive_stopword_and_coherence_regressions);
+    RUN_TEST(test_31_windows_bibliography_and_citation_queries);
 
     printf("------------------------------------------------\n");
     printf("C17 Test Results: %d passed, %d failed (total %d)\n", g_passed, g_failed, g_passed + g_failed);

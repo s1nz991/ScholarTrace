@@ -12,9 +12,12 @@ A single compiled C17 binary (`./scholartrace`) powers:
 
 ## Windows 10/11
 
-ScholarTrace can be built for Windows using the MSYS2 MSYS runtime (no WSL, Python or Node.js required). Install [MSYS2](https://www.msys2.org/), update it, then run `setup-windows.bat` once and `launch.bat` to open the existing GUI in Edge or Chrome. See [Windows setup and database transfer](docs/WINDOWS.md). Ubuntu continues to use `make` and `./launch.sh`.
+ScholarTrace can be built for Windows using the MSYS2 MSYS runtime (no WSL, Python or Node.js required). Install [MSYS2](https://www.msys2.org/), update it, then run `setup-windows.bat` once and `launch.bat` to open the existing GUI in Edge or Chrome. See [Windows setup and database transfer](docs/WINDOWS.md). Ubuntu continues to use `make` and `./launch.sh`. On Windows, run `launch.bat "C:\path\to\scholartrace.db"` to use a transferred database directly; the launcher prints the database path and loaded paper count.
 
 ---
+
+## Similarity coverage
+Bibliography is excluded by default (toggle in advanced settings, or use `--include-bib`). Online analysis uses eligible body keywords, distinctive phrases and up to two citation DOIs within the query budget. Automatic provider selection starts with OpenAlex and may use Europe PMC, Crossref or arXiv when appropriate. Only lawfully accessible extracted full text is indexed; DOIs themselves are not matches. The report shows the local corpus at start, newly indexed papers, total compared, and coverage warnings. A low score against a small corpus is not an originality verdict.
 
 ## What's New in ScholarTrace V2
 
@@ -43,7 +46,7 @@ The **Repository** page provides two sections — **Indexed papers** and **Disco
 The **New analysis** page supports two modes:
 - **Local analysis** (default): Preserves exact offline local-only similarity detection behavior.
 - **Online-assisted analysis** (`src/online_analysis.c`):
-  - Requires explicit user consent before sending any extracted keywords or phrases externally; **never transmits the full submitted document**.
+  - Requires explicit user consent before sending any extracted keywords, phrases or citation DOI identifiers externally; **never transmits the full submitted document**.
   - Runs asynchronously in a background `pthread` (`POST /api/analyze/online` -> HTTP `202 Accepted`), keeping the CivetWeb HTTP server completely non-blocking.
   - Extracts bounded informative keywords and distinctive multiword passage phrases, searches integrated providers, deduplicates and ranks candidates, downloads a bounded number of legally accessible OA PDFs, extracts real text via `pdftotext`, incrementally indexes them, compares using the exact C17 DSA engine, and outputs a full **Coverage & Transparency** report.
   - Supports 6 live progress stages, cooperative job cancellation (`POST /api/analyze/jobs/{id}/cancel`), bounded timeouts, disk quotas, and graceful fallback on network/provider failures.
@@ -146,11 +149,11 @@ ScholarTrace works out of the box with **OpenAlex**, **arXiv**, and **Crossref**
    export SEMANTIC_SCHOLAR_API_KEY="your_s2_api_key"          # Optional: enables Semantic Scholar (1 req/sec pacing)
    ```
 3. Optional conservative resource limit overrides (student-laptop defaults shown):
-   - `SCHOLARTRACE_MAX_QUERIES=4` (range `1..8`)
-   - `SCHOLARTRACE_MAX_CANDIDATES_PER_QUERY=6` (range `1..15`)
-   - `SCHOLARTRACE_MAX_DOWNLOADS=5` (range `1..12`)
+   - `SCHOLARTRACE_MAX_QUERIES=6` (range `1..8`)
+   - `SCHOLARTRACE_MAX_CANDIDATES_PER_QUERY=10` (range `1..15`)
+   - `SCHOLARTRACE_MAX_DOWNLOADS=12` (range `1..12`)
    - `SCHOLARTRACE_MAX_DISK_MB=250` (range `20..2048`)
-   - `SCHOLARTRACE_ONLINE_TIMEOUT_SEC=60` (range `10..180`)
+   - `SCHOLARTRACE_ONLINE_TIMEOUT_SEC=120` (range `10..180`)
    - `SCHOLARTRACE_REQUEST_TIMEOUT_SEC=18` (range `5..45`)
    - `SCHOLARTRACE_MAX_PDF_MB=15` (range `2..25`)
 
@@ -177,7 +180,7 @@ On startup, `st_repo_open()` automatically runs idempotent V1 → V2 migrations 
 
 ## Documented Limitations
 
-- **Coverage Scope**: Online-assisted analysis inspects only a bounded number of top-ranked open-access papers per run (default 4 queries, 5 downloads) plus locally indexed papers. Closed-access/paywalled articles remain metadata-only and are never scraped or bypassed.
+- **Coverage Scope**: Online-assisted analysis inspects only a bounded number of top-ranked open-access papers per run (default 6 queries, up to 12 downloads) plus locally indexed papers. Closed-access/paywalled articles remain metadata-only and are never scraped or bypassed.
 - **Lexical Overlap vs. Plagiarism**: Unmatched content does not prove originality, and matched text may represent legitimate citations, definitions, equations, or common technical phrasing.
 - **PDF Extraction**: Text extraction relies on Poppler `pdftotext`; image-only scanned PDFs without an embedded text layer cannot be indexed without OCR.
 - **API Rate Limits**: Without an `OPENALEX_API_KEY`, OpenAlex shares an IP-based daily pool; Semantic Scholar requires an API key for predictable 1 req/sec throughput; Unpaywall requires a valid contact email.

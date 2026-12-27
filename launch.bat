@@ -10,7 +10,7 @@ if not exist "%MSYS2_ROOT%\usr\bin\bash.exe" (
 )
 set "MSYSTEM=MSYS"
 set "CHERE_INVOKING=1"
-"%MSYS2_ROOT%\usr\bin\bash.exe" --login scripts/windows-launch.sh
+"%MSYS2_ROOT%\usr\bin\bash.exe" --login scripts/windows-launch.sh "%~1"
 set "RESULT=%ERRORLEVEL%"
 popd
 if not "%RESULT%"=="0" pause

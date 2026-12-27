@@ -22,14 +22,36 @@ load_env() {
         [[ "$line" == *=* ]] || continue
         key="${line%%=*}"; value="${line#*=}"
         case "$key" in
-            OPENALEX_API_KEY|SCHOLARTRACE_CONTACT_EMAIL|CROSSREF_MAILTO|UNPAYWALL_EMAIL|SEMANTIC_SCHOLAR_API_KEY|CORE_API_KEY)
+            OPENALEX_API_KEY|SCHOLARTRACE_CONTACT_EMAIL|CROSSREF_MAILTO|UNPAYWALL_EMAIL|SEMANTIC_SCHOLAR_API_KEY|CORE_API_KEY|SCHOLARTRACE_DB|SCHOLARTRACE_PAPERS_DIR|SCHOLARTRACE_MAX_QUERIES|SCHOLARTRACE_MAX_CANDIDATES_PER_QUERY|SCHOLARTRACE_MAX_DOWNLOADS|SCHOLARTRACE_ONLINE_TIMEOUT_SEC|SCHOLARTRACE_MAX_DISK_MB|SCHOLARTRACE_REQUEST_TIMEOUT_SEC|SCHOLARTRACE_MAX_PDF_MB)
                 if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; fi
                 if [[ -z "${!key:-}" && -n "$value" ]]; then export "$key=$value"; fi ;;
         esac
     done < "$file"
 }
 load_env .env
-mkdir -p .windows-runtime data/papers
+mkdir -p .windows-runtime
+# Optional database path from launch.bat, or environment. Never silently create
+# a new DB when the caller explicitly points to an existing corpus.
+db_input="${1:-${SCHOLARTRACE_DB:-}}"
+if [[ -n "$db_input" ]]; then
+    db_path="$(cygpath -ua "$db_input")"
+    [[ -f "$db_path" ]] || { echo "Database not found: $db_input" >&2; exit 1; }
+else
+    db_path="$PWD/data/scholartrace.db"
+    if [[ ! -f "$db_path" ]]; then
+        echo "No existing database found at $(cygpath -w "$db_path")."
+        echo "To use a transferred database, close this window and run launch.bat with its full path."
+        read -r -p "Create an empty repository here instead? [y/N] " answer || exit 1
+        [[ "$answer" == [yY] || "$answer" == [yY][eE][sS] ]] || exit 1
+    fi
+fi
+if [[ -n "${SCHOLARTRACE_PAPERS_DIR:-}" ]]; then
+    papers_dir="$(cygpath -ua "$SCHOLARTRACE_PAPERS_DIR")"
+else
+    papers_dir="$(dirname "$db_path")/papers"
+fi
+mkdir -p "$(dirname "$db_path")" "$papers_dir"
+echo "Using database: $(cygpath -w "$db_path")"
 
 # Do not attach to or terminate an unrelated process on the same port.
 if (echo >/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
@@ -54,7 +76,7 @@ fi
 [[ -x "$browser" ]] || { echo "Install Microsoft Edge or Google Chrome, or set SCHOLARTRACE_BROWSER to its exe path." >&2; exit 1; }
 
 # Keep the server life cycle in this console. TERM invokes ScholarTrace's graceful shutdown.
-./scholartrace.exe serve --port "$port" --db data/scholartrace.db --web web >.windows-runtime/backend.log 2>&1 &
+./scholartrace.exe serve --port "$port" --db "$db_path" --papers-dir "$papers_dir" --web web >.windows-runtime/backend.log 2>&1 &
 server_pid=$!
 cleanup() {
     trap - EXIT INT TERM
@@ -80,6 +102,13 @@ if (( ! healthy )); then
     echo "Backend failed to start. See .windows-runtime/backend.log" >&2
     tail -n 20 .windows-runtime/backend.log >&2
     exit 1
+fi
+if [[ "$body" =~ \"indexed_papers\":([0-9]+) ]]; then
+    indexed="${BASH_REMATCH[1]}"
+    echo "Indexed papers loaded: $indexed"
+    if (( indexed < 10 )); then
+        echo "Warning: very small corpus. If you copied an existing database, check the path above."
+    fi
 fi
 profile="$(cygpath -w "$(pwd)/.windows-runtime/browser-profile")"
 MSYS2_ARG_CONV_EXCL='*' "$browser" "--app=$url" "--user-data-dir=$profile" --no-first-run &

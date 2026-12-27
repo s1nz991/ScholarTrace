@@ -80,6 +80,68 @@ static bool query_is_near_duplicate(char **existing, size_t count, const char *c
     return false;
 }
 
+/* Query keywords are limited to eligible body tokens. Bibliographic DOIs
+ * are handled separately; excluded reference titles cannot dominate keywords. */
+static void count_search_keywords(const StTokenizedDoc *doc, size_t top_n,
+                                  StWordFreqEntry **out, size_t *count) {
+    *out = NULL;
+    *count = 0;
+    if (!doc || doc->token_count == 0) return;
+    StToken *eligible = malloc(doc->token_count * sizeof(*eligible));
+    if (!eligible) return;
+    size_t n = 0;
+    for (size_t i = 0; i < doc->token_count; i++) {
+        if (doc->tokens[i].eligible) eligible[n++] = doc->tokens[i];
+    }
+    st_count_word_frequencies(eligible, n, true, 4, top_n, out, count, NULL);
+    free(eligible);
+}
+
+static bool query_is_doi(const char *query) {
+    return query && strncmp(query, "10.", 3) == 0 && strchr(query, '/') != NULL;
+}
+
+/* Extract at most two distinct, short citation DOIs; never send bibliography
+ * lines or the whole document. They consume the same bounded query budget. */
+static size_t append_citation_dois(const StTokenizedDoc *doc, char **queries,
+                                   size_t count, size_t limit) {
+    if (!doc->full_text || limit < 4 || count >= limit - 2) return count;
+    const char *text = doc->full_text;
+    size_t len = doc->full_text_len;
+    size_t added = 0;
+    for (size_t i = 0; i + 7 < len && added < 2 && count < limit - 2; i++) {
+        if (text[i] != '1' || text[i+1] != '0' || text[i+2] != '.') continue;
+        if (i > 0 && isalnum((unsigned char)text[i-1])) continue;
+        size_t j = i + 3;
+        while (j < len && isdigit((unsigned char)text[j]) && j - i <= 13) j++;
+        size_t digits = j - i - 3;
+        if (digits < 4 || digits > 9 || j >= len || text[j] != '/') continue;
+        size_t suffix = ++j;
+        while (j < len && j - i < 120) {
+            unsigned char c = (unsigned char)text[j];
+            if (!isalnum(c) && c != '.' && c != '-' && c != '_' && c != '/') break;
+            j++;
+        }
+        while (j > suffix && text[j-1] == '.') j--;
+        if (j <= suffix || j - i >= 120) continue;
+        char doi[120];
+        memcpy(doi, text + i, j - i);
+        doi[j-i] = '\0';
+        bool duplicate = false;
+        for (size_t k = 0; k < count; k++) {
+            if (strcasecmp(queries[k], doi) == 0) duplicate = true;
+        }
+        if (!duplicate) {
+            char *copy = st_strdup(doi);
+            if (!copy) break;
+            queries[count++] = copy;
+            added++;
+        }
+        i = j - 1;
+    }
+    return count;
+}
+
 int st_generate_search_queries(
     const StTokenizedDoc *qdoc,
     int max_queries,
@@ -90,7 +152,7 @@ int st_generate_search_queries(
     *out_count = 0;
     if (!qdoc || qdoc->token_count == 0) return 0;
 
-    int limit = max_queries > 0 ? max_queries : 4;
+    int limit = max_queries > 0 ? max_queries : 6;
     if (limit > 8) limit = 8;
 
     char **queries = (char **)calloc((size_t)limit, sizeof(char *));
@@ -100,7 +162,7 @@ int st_generate_search_queries(
     /* Extract top informative keywords using our C separate-chaining hash table + Merge Sort */
     StWordFreqEntry *kws = NULL;
     size_t kw_cnt = 0;
-    st_count_word_frequencies(qdoc->tokens, qdoc->token_count, true, 4, 20, &kws, &kw_cnt, NULL);
+    count_search_keywords(qdoc, 20, &kws, &kw_cnt);
 
     /* Query 1: Top distinctive academic keywords (up to 6 terms, <= 96 chars) */
     if (kw_cnt > 0 && qcnt < (size_t)limit) {
@@ -116,7 +178,9 @@ int st_generate_search_queries(
         if (buf[0]) queries[qcnt++] = st_strdup(buf);
     }
 
-    /* Queries 2..limit: Distinctive passage-based multiword phrases across positional bands.
+    qcnt = append_citation_dois(qdoc, queries, qcnt, (size_t)limit);
+
+    /* Remaining queries: Distinctive passage-based multiword phrases across positional bands.
      * Slide a 10-token window across eligible tokens, score each passage window by informative
      * non-stopword density + longer technical word specificity, sort via st_merge_sort,
      * and pick non-overlapping high-specificity phrases from distinct parts of the document.
@@ -261,6 +325,10 @@ static double score_candidate_against_doc(
     /* Bonus for matching multiple terms from any distinctive passage query */
     for (size_t q = 0; q < query_cnt; q++) {
         const char *p = queries[q];
+        if (query_is_doi(p)) {
+            if (cand->doi && strcasecmp(cand->doi, p) == 0) score += 100.0;
+            continue;
+        }
         int hits = 0;
         while (*p) {
             while (*p && isspace((unsigned char)*p)) p++;
@@ -311,6 +379,7 @@ typedef struct {
     size_t papers_newly_indexed;
     size_t papers_already_indexed;
     size_t papers_compared;
+    size_t indexed_papers_at_start;
     size_t papers_inaccessible_or_failed;
 } StCoverageTracker;
 
@@ -355,6 +424,7 @@ static cJSON *build_coverage_json(
     cJSON_AddNumberToObject(o, "papers_already_indexed", (double)cov->papers_already_indexed);
     cJSON_AddNumberToObject(o, "papers_indexed", (double)(cov->papers_newly_indexed + cov->papers_already_indexed));
     cJSON_AddNumberToObject(o, "papers_compared", (double)cov->papers_compared);
+    cJSON_AddNumberToObject(o, "indexed_papers_at_start", (double)cov->indexed_papers_at_start);
     cJSON_AddNumberToObject(o, "papers_inaccessible_or_failed", (double)cov->papers_inaccessible_or_failed);
     cJSON_AddBoolToObject(o, "provider_search_incomplete", cov->provider_incomplete);
 
@@ -404,7 +474,7 @@ static cJSON *execute_online_pipeline(
     if (!online_opts || !online_opts->consent_external_search) {
         if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz,
-                     "Explicit user consent is required before sending extracted keywords or phrases "
+                     "Explicit user consent is required before sending extracted keywords, phrases or citation DOIs "
                      "to external academic search providers.");
         }
         return NULL;
@@ -433,9 +503,18 @@ static cJSON *execute_online_pipeline(
 
     long long start_ms = now_mono_ms();
     long long deadline_ms = start_ms + (long long)timeout_sec * 1000LL;
+    /* Leave time for full-text retrieval instead of exhausting the entire
+       online budget on metadata searches. */
+    long long search_deadline_ms = start_ms + (long long)timeout_sec * 500LL;
 
     StCoverageTracker cov;
     memset(&cov, 0, sizeof(cov));
+    st_repo_lock(repo);
+    cov.indexed_papers_at_start = st_index_document_count(st_repo_get_index(repo));
+    st_repo_unlock(repo);
+    if (cov.indexed_papers_at_start < 10) {
+        cov_add_warning(&cov, "Very small local corpus: confirm that the intended SQLite database is loaded.");
+    }
 
     /* Stage 1: Processing document */
     if (progress_cb) {
@@ -484,36 +563,53 @@ static cJSON *execute_online_pipeline(
             return NULL;
         }
 
-        long long rem_sec = (deadline_ms - now_mono_ms()) / 1000LL;
+        long long rem_sec = (search_deadline_ms - now_mono_ms()) / 1000LL;
         if (rem_sec <= 2) {
             cov.provider_incomplete = true;
             cov_add_warning(&cov, "Search time budget reached; continuing with candidates discovered so far.");
             break;
         }
 
-        const char *target_provider = (online_opts->provider_filter && online_opts->provider_filter[0])
-                                          ? online_opts->provider_filter
-                                          : "openalex";
-        bool use_oa_fulltext = (strcmp(target_provider, "openalex") == 0 && q > 0);
+        const char *filter = (online_opts->provider_filter && online_opts->provider_filter[0])
+                                 ? online_opts->provider_filter : "auto";
+        bool automatic = strcmp(filter, "auto") == 0;
+        bool by_doi = query_is_doi(queries[q]);
+        const char *target_provider = automatic
+            ? (!by_doi && q > 0 && q % 3 == 0 && env_cfg.europe_pmc_enabled ? "europe_pmc" : "openalex")
+            : filter;
+        bool use_oa_fulltext = !by_doi && strcmp(target_provider, "openalex") == 0 && q > 0;
 
         StSearchRequest sreq;
         memset(&sreq, 0, sizeof(sreq));
         sreq.query = queries[q];
-        sreq.field = use_oa_fulltext ? "fulltext" : "all";
+        sreq.field = by_doi ? "doi" : (use_oa_fulltext ? "fulltext" : "all");
         sreq.provider = target_provider;
         sreq.sort = "relevance";
-        sreq.open_access_only = (strcmp(target_provider, "openalex") == 0);
+        sreq.open_access_only = !by_doi && (strcmp(target_provider, "openalex") == 0 || strcmp(target_provider, "europe_pmc") == 0);
         sreq.page = 1;
-        sreq.per_page = max_cand_per_q;
+        sreq.per_page = by_doi ? 1 : max_cand_per_q;
         sreq.timeout_sec = (int)(rem_sec < env_cfg.per_request_timeout_sec ? rem_sec : env_cfg.per_request_timeout_sec);
 
         StSearchResponse sr;
         int search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
         /* Fallback to OpenAlex general search if remote fulltext.search returns 0 hits for a phrase */
-        if (search_rc == 0 && sr.count == 0 && use_oa_fulltext && !(cancel_flag && *cancel_flag)) {
-            st_search_response_free(&sr);
-            sreq.field = "all";
-            search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+        if (search_rc == 0 && sr.count == 0 && !(cancel_flag && *cancel_flag)) {
+            /* Preserve diagnostics from every attempt, even when retrying. */
+            for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(&cov, sr.providers_searched[p]);
+            for (size_t w = 0; w < sr.warnings_count; w++) cov_add_warning(&cov, sr.warnings[w]);
+            if (sr.incomplete) cov.provider_incomplete = true;
+            long long retry_sec = (search_deadline_ms - now_mono_ms()) / 1000LL;
+            if (retry_sec > 2 && (use_oa_fulltext || automatic)) {
+                if (automatic && (by_doi || !use_oa_fulltext)) {
+                    sreq.provider = strcmp(target_provider, "openalex") == 0
+                        ? (by_doi ? "crossref" : (env_cfg.europe_pmc_enabled ? "europe_pmc" : "arxiv"))
+                        : "openalex";
+                }
+                sreq.field = by_doi ? "doi" : "all";
+                sreq.timeout_sec = (int)(retry_sec < env_cfg.per_request_timeout_sec ? retry_sec : env_cfg.per_request_timeout_sec);
+                st_search_response_free(&sr);
+                search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+            }
         }
         if (search_rc == 0) {
             for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(&cov, sr.providers_searched[p]);
@@ -561,7 +657,7 @@ static cJSON *execute_online_pipeline(
 
     StWordFreqEntry *doc_kws = NULL;
     size_t doc_kw_cnt = 0;
-    st_count_word_frequencies(qdoc.tokens, qdoc.token_count, true, 4, 25, &doc_kws, &doc_kw_cnt, NULL);
+    count_search_keywords(&qdoc, 25, &doc_kws, &doc_kw_cnt);
 
     for (size_t i = 0; i < all_cnt; i++) {
         all_cands[i].relevance_score = score_candidate_against_doc(&all_cands[i], doc_kws, doc_kw_cnt, queries, query_cnt);
@@ -583,7 +679,7 @@ static cJSON *execute_online_pipeline(
 
     int downloads_attempted = 0;
     int downloads_succeeded = 0;
-    int max_attempts = max_downloads * 2;
+    int max_attempts = max_downloads * 3;
     for (size_t i = 0; i < all_cnt && downloads_succeeded < max_downloads && downloads_attempted < max_attempts; i++) {
         if (cancel_flag && *cancel_flag) {
             for (size_t j = 0; j < all_cnt; j++) st_discovered_paper_free(&all_cands[j]);
@@ -609,7 +705,9 @@ static cJSON *execute_online_pipeline(
         }
 
         /* Skip closed/non-OA papers that have neither PDF URL nor arXiv ID nor DOI */
-        if (!all_cands[i].full_text_available && !all_cands[i].pdf_url && !all_cands[i].arxiv_id) {
+        if (!all_cands[i].full_text_available && !all_cands[i].pdf_url &&
+            !all_cands[i].arxiv_id && !all_cands[i].doi && !all_cands[i].fulltext_xml_url &&
+            !all_cands[i].inline_full_text) {
             cov.papers_inaccessible_or_failed++;
             continue;
         }
@@ -617,9 +715,10 @@ static cJSON *execute_online_pipeline(
         downloads_attempted++;
         if (progress_cb) {
             char det[220];
-            snprintf(det, sizeof(det), "Downloading OA paper %d/%d: %.120s",
-                     downloads_attempted, max_downloads, all_cands[i].title ? all_cands[i].title : "Paper");
-            int pct = 45 + (downloads_attempted * 20) / (max_downloads > 0 ? max_downloads : 1);
+            snprintf(det, sizeof(det), "Retrieval attempt %d/%d: %.120s",
+                     downloads_attempted, max_attempts, all_cands[i].title ? all_cands[i].title : "Paper");
+            int pct = 45 + (downloads_attempted * 20) / max_attempts;
+            if (pct > 65) pct = 65;
             progress_cb(progress_ctx, "retrieving_papers", "Retrieving candidate papers",
                         det, pct, &cov, queries, query_cnt);
         }
@@ -880,7 +979,7 @@ int st_online_job_start(
     if (!online_opts->consent_external_search) {
         if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz,
-                     "Explicit consent is required before sending extracted keywords or phrases "
+                     "Explicit consent is required before sending extracted keywords, phrases or citation DOIs "
                      "to external academic search providers.");
         }
         return -1;
@@ -928,7 +1027,7 @@ int st_online_job_start(
         snprintf(j->provider_filter_buf, sizeof(j->provider_filter_buf), "%s", online_opts->provider_filter);
         j->online_opts.provider_filter = j->provider_filter_buf;
     } else {
-        j->online_opts.provider_filter = "all";
+        j->online_opts.provider_filter = "auto";
     }
     j->thread_active = true;
 

@@ -305,8 +305,14 @@ export default function ReportPage({ report, onNavigate }) {
             <span>
               Papers indexed: <strong>{coverage.papers_indexed ?? 0}</strong>
             </span>
+            {coverage.indexed_papers_at_start != null && (
+              <span>Local papers at start: <strong>{coverage.indexed_papers_at_start}</strong></span>
+            )}
+            {coverage.papers_newly_indexed != null && (
+              <span>Newly indexed: <strong>{coverage.papers_newly_indexed}</strong></span>
+            )}
             <span>
-              Papers compared: <strong>{coverage.papers_compared ?? metrics.total_indexed_docs}</strong>
+              Total papers compared: <strong>{coverage.papers_compared ?? metrics.total_indexed_docs}</strong>
             </span>
             <span>
               Inaccessible / failed: <strong>{coverage.papers_inaccessible_or_failed ?? 0}</strong>
@@ -316,9 +322,14 @@ export default function ReportPage({ report, onNavigate }) {
               <strong>{coverage.provider_search_incomplete ? 'Incomplete (partial)' : 'Complete'}</strong>
             </span>
           </div>
-          {coverage.provider_search_incomplete && (coverage.provider_warnings || []).length > 0 && (
+          {(coverage.papers_compared ?? metrics.total_indexed_docs ?? 0) < 10 && (
             <div className="coverage-warning">
-              Partial search warning: {coverage.provider_warnings.join(' · ')}
+              Very small comparison corpus. Check that your existing database is loaded; a low score against few papers is not evidence of originality.
+            </div>
+          )}
+          {(coverage.provider_warnings || []).length > 0 && (
+            <div className="coverage-warning">
+              Coverage notes: {coverage.provider_warnings.join(' · ')}
             </div>
           )}
           <p className="coverage-note">

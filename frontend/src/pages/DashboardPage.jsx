@@ -51,13 +51,13 @@ export default function DashboardPage({
   const [minPassageLength, setMinPassageLength] = useState(8);
   const [enableLcs, setEnableLcs] = useState(true);
   const [excludeInsignificantMatches, setExcludeInsignificantMatches] = useState(true);
-  const [excludeBibliography, setExcludeBibliography] = useState(false);
+  const [excludeBibliography, setExcludeBibliography] = useState(true);
   const [excludeQuotes, setExcludeQuotes] = useState(false);
 
   // Conservative online analysis limits
-  const [maxQueries, setMaxQueries] = useState(4);
-  const [maxDownloads, setMaxDownloads] = useState(5);
-  const [timeoutSec, setTimeoutSec] = useState(60);
+  const [maxQueries, setMaxQueries] = useState(6);
+  const [maxDownloads, setMaxDownloads] = useState(12);
+  const [timeoutSec, setTimeoutSec] = useState(120);
 
   const [loading, setLoading] = useState(false);
   const [onlineJob, setOnlineJob] = useState(null);
@@ -138,7 +138,7 @@ export default function DashboardPage({
     if (analysisMode === 'online_assisted') {
       if (!consentExternal) {
         setError(
-          'Please confirm consent before sending extracted keywords and distinctive phrases to external academic search providers.'
+          'Please confirm consent before sending extracted keywords, distinctive phrases and citation DOI identifiers to external academic search providers.'
         );
         return;
       }
@@ -270,7 +270,7 @@ export default function DashboardPage({
             >
               <div className="mode-card-title">Online-assisted analysis</div>
               <div className="mode-card-desc">
-                Searches OpenAlex, arXiv & Crossref using extracted phrases, retrieves open-access
+                Searches OpenAlex and other academic catalogs using short phrases and citation DOIs, retrieves open-access
                 full text, indexes, and compares.
               </div>
             </button>
@@ -419,8 +419,8 @@ export default function DashboardPage({
                 />
                 <span>
                   <strong>External search consent:</strong> I consent to sending short extracted
-                  keywords and distinctive phrases (never the full submitted document) to external
-                  academic search APIs (OpenAlex, arXiv, Crossref) to locate legally accessible
+                  keywords, distinctive phrases and citation DOI identifiers (never the full submitted document) to external
+                  academic search APIs (OpenAlex, Europe PMC, arXiv, Crossref) to locate legally accessible
                   open-access full-text papers.
                 </span>
               </label>

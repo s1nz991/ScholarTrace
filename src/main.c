@@ -48,8 +48,8 @@ static void print_usage(const char *prog) {
             "Usage:\n"
             "  %s serve [--port 8080] [--db data/scholartrace.db] [--web web]\n"
             "  %s analyze <file|text> [--text] [--title T] [--db DB] [--k 5] [--w 4] [--min-len 8]\n"
-            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes] [--include-insignificant]\n"
-            "                          [--online --consent [--max-queries 4] [--max-downloads 5] [--timeout 60]]\n"
+            "                          [--no-lcs] [--include-bib] [--exclude-quotes] [--include-insignificant]\n"
+            "                          [--online --consent [--max-queries 6] [--max-downloads 12] [--timeout 120]]\n"
             "                          [--json out.json]\n"
             "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref|core|europe_pmc]\n"
             "                         [--open-access] [--per-page 10] [--db DB]\n"
@@ -325,7 +325,7 @@ int main(int argc, char **argv) {
             cfg.min_passage_length = atoi(find_opt(argc, argv, "--min-len", "8"));
             cfg.enable_lcs = !has_flag(argc, argv, "--no-lcs");
             cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
-            cfg.exclude_bibliography = has_flag(argc, argv, "--exclude-bib");
+            cfg.exclude_bibliography = !has_flag(argc, argv, "--include-bib");
             cfg.exclude_quotes = has_flag(argc, argv, "--exclude-quotes");
             cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
             const char *sub_title = find_opt(argc, argv, "--title", is_text ? "CLI Text Submission" : input);
@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
                 opts.max_queries = atoi(find_opt(argc, argv, "--max-queries", "0"));
                 opts.max_downloads = atoi(find_opt(argc, argv, "--max-downloads", "0"));
                 opts.timeout_sec = atoi(find_opt(argc, argv, "--timeout", "0"));
-                opts.provider_filter = find_opt(argc, argv, "--provider", "openalex");
+                opts.provider_filter = find_opt(argc, argv, "--provider", "auto");
 
                 cJSON *report = st_run_online_analysis_sync(repo, &parsed, sub_title, &cfg, &opts, NULL, err, sizeof(err));
                 if (!report) {

@@ -116,7 +116,11 @@ static bool is_bib_heading_line(const char *line, size_t len) {
     size_t i = 0;
     while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
     size_t num_start = i;
-    while (i < len && (isdigit((unsigned char)line[i]) || line[i] == '.')) i++;
+    while (i < len && isdigit((unsigned char)line[i])) i++;
+    if (i == num_start) {
+        while (i < len && strchr("IVXLCDMivxlcdm", line[i]) && line[i] != '\0') i++;
+    }
+    if (i > num_start && i < len && line[i] == '.') i++;
     if (i > num_start && i < len && (line[i] == ' ' || line[i] == '\t')) {
         while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
     } else {
@@ -124,7 +128,7 @@ static bool is_bib_heading_line(const char *line, size_t len) {
     }
 
     size_t end = len;
-    while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == ':')) {
+    while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == '\r' || line[end - 1] == ':')) {
         end--;
     }
 

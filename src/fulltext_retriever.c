@@ -261,8 +261,10 @@ static void build_candidate_urls(
         }
     }
 
-    /* 5. If still no OA URL and DOI is present, query OpenAlex by DOI */
-    if (allow_secondary_lookup && *out_count == 0 && cand->doi && cand->doi[0] && !(cancel_flag && *cancel_flag)) {
+    /* 5. Resolve a DOI through OpenAlex when no URL exists or a different provider supplied it. */
+    if (allow_secondary_lookup && *out_count < max_urls && cand->doi && cand->doi[0] &&
+        (*out_count == 0 || !cand->provider || strcmp(cand->provider, "openalex") != 0) &&
+        !(cancel_flag && *cancel_flag)) {
         StSearchRequest req;
         memset(&req, 0, sizeof(req));
         req.query = cand->doi;
@@ -274,7 +276,11 @@ static void build_candidate_urls(
         StSearchResponse sr;
         if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
             if (sr.count > 0 && sr.papers[0].pdf_url && strncmp(sr.papers[0].pdf_url, "https://", 8) == 0) {
-                snprintf(urls[(*out_count)++], 1024, "%s", sr.papers[0].pdf_url);
+                bool dup = false;
+                for (size_t i = 0; i < *out_count; i++) {
+                    if (strcmp(urls[i], sr.papers[0].pdf_url) == 0) dup = true;
+                }
+                if (!dup) snprintf(urls[(*out_count)++], 1024, "%s", sr.papers[0].pdf_url);
                 if (sr.papers[0].license_info && out_license && !out_license[0]) {
                     snprintf(out_license, lic_sz, "%s", sr.papers[0].license_info);
                 }
@@ -555,6 +561,6 @@ int st_retrieve_and_index_paper(
     StRetrieveOutcome *out_outcome
 ) {
     return st_retrieve_and_index_paper_ex(
-        repo, candidate, NULL, 0, true, 0, timeout_sec, cancel_flag, out_outcome
+        repo, candidate, NULL, 0, true, 150, timeout_sec, cancel_flag, out_outcome
     );
 }
