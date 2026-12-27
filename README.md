@@ -10,6 +10,12 @@ A single compiled C17 binary (`./scholartrace`) powers:
 
 ---
 
+## Windows 10/11
+
+ScholarTrace can be built for Windows using the MSYS2 MSYS runtime (no WSL, Python or Node.js required). Install [MSYS2](https://www.msys2.org/), update it, then run `setup-windows.bat` once and `launch.bat` to open the existing GUI in Edge or Chrome. See [Windows setup and database transfer](docs/WINDOWS.md). Ubuntu continues to use `make` and `./launch.sh`.
+
+---
+
 ## What's New in ScholarTrace V2
 
 ### 1. Comprehensive Report & Document Content Analytics

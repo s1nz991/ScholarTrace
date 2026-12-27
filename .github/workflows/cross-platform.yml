@@ -1,0 +1,33 @@
+name: Cross-platform C build and smoke test
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y build-essential poppler-utils curl
+      - run: make -j2 && make test
+      - run: bash scripts/smoke-platform.sh
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          update: true
+          install: gcc make curl mingw-w64-ucrt-x86_64-poppler
+      - run: |
+          bash scripts/windows-build.sh --no-install
+          export PATH="/usr/bin:/ucrt64/bin:$PATH"
+          make test
+          bash scripts/smoke-platform.sh

@@ -12,7 +12,17 @@ CFLAGS_3P = -O2 -w -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetw
             -DNO_SSL -DNO_CGI -DUSE_STACK_SIZE=102400
 LDFLAGS = -pthread -lm -ldl
 
-BUILD_DIR = build
+# Windows builds use the MSYS2 POSIX runtime (not WSL).
+# Separate artifacts prevent a Windows build from overwriting a Linux build.
+HOST_OS := $(shell uname -s)
+ifneq ($(filter MSYS% CYGWIN%,$(HOST_OS)),)
+  BUILD_DIR = build-windows
+  EXEEXT = .exe
+  LDFLAGS = -pthread -lm
+else
+  BUILD_DIR = build
+  EXEEXT =
+endif
 
 DSA_SRCS = \
 	src/tokenizer.c \
@@ -48,9 +58,9 @@ SERVICE_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SERVICE_SRCS))
 TP_OBJS = $(BUILD_DIR)/sqlite3.o $(BUILD_DIR)/cJSON.o $(BUILD_DIR)/civetweb.o $(BUILD_DIR)/miniz.o
 MAIN_OBJ = $(BUILD_DIR)/main.o
 
-TARGET = scholartrace
-TEST_BIN = $(BUILD_DIR)/test_scholartrace
-BENCH_BIN = $(BUILD_DIR)/benchmark_c
+TARGET = scholartrace$(EXEEXT)
+TEST_BIN = $(BUILD_DIR)/test_scholartrace$(EXEEXT)
+BENCH_BIN = $(BUILD_DIR)/benchmark_c$(EXEEXT)
 
 .PHONY: all test bench clean
 

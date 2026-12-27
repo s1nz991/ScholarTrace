@@ -41,3 +41,8 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Windows build artifacts and application profile
+build-windows/
+/scholartrace.exe
+/.windows-runtime/

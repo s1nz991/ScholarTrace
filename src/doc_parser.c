@@ -221,6 +221,7 @@ static int parse_pdf_bytes(
         char *const argv[] = {
             "pdftotext",
             "-enc", "UTF-8",
+            "-eol", "unix",
             tmp_path,
             "-",
             NULL
