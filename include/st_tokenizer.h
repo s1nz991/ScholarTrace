@@ -40,6 +40,15 @@ int st_tokenize_canonical(
     StTokenizedDoc *out_doc
 );
 
+/* Detect bibliography byte range [out_start, out_end) while preserving any trailing Appendix section.
+ * Returns true if a bibliography heading was found. */
+bool st_detect_bibliography_span(
+    const char *text,
+    size_t len,
+    size_t *out_start,
+    size_t *out_end
+);
+
 void st_tokenized_doc_free(StTokenizedDoc *doc);
 
 #endif /* ST_TOKENIZER_H */

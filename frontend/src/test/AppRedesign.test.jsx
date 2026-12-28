@@ -75,20 +75,26 @@ describe('ScholarTrace UI Redesign', () => {
     expect(screen.queryByText(/DSA Engine/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Visualizer/i)).not.toBeInTheDocument();
 
-    expect(screen.getByRole('heading', { name: 'Check a document' })).toBeInTheDocument();
-    expect(
-      screen.getByText('Compare your document against the indexed academic repository.')
-    ).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Analyze Document' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Analyze Document' })).toBeInTheDocument();
+
+    // Ensure all legacy separate analysis mode buttons are completely removed
+    expect(screen.queryByText(/Local analysis/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Online-assisted analysis/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Manual Literature Review/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Automatic Reference Check/i)).not.toBeInTheDocument();
 
     // Live word count updates
     const textarea = screen.getByLabelText('Document text');
     fireEvent.change(textarea, { target: { value: 'One two three four five' } });
     expect(screen.getByTestId('live-word-count')).toHaveTextContent('5 words');
 
-    // Analysis settings collapsed by default, expands with simplified labels + insignificant-match filter enabled by default
+    // Analysis settings collapsed by default, expands with bibliography exclusion + semantic review enabled by default
     expect(screen.queryByText('Detect modified passages')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Analysis settings/i }));
     expect(screen.getByText('Detect modified passages')).toBeInTheDocument();
+    expect(screen.getByLabelText(/Exclude bibliography section/i)).toBeChecked();
+    expect(screen.getByLabelText(/Semantic paraphrase review/i)).toBeChecked();
     expect(
       screen.getByLabelText(/Exclude insignificant matches/i)
     ).toBeChecked();

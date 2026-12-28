@@ -114,7 +114,7 @@ static inline StAnalysisConfig st_default_config(void) {
     cfg.enable_lcs = true;
     cfg.max_lcs_window = ST_DEFAULT_MAX_LCS_WINDOW;
     cfg.min_lcs_ratio = ST_DEFAULT_MIN_LCS_RATIO;
-    cfg.exclude_bibliography = false;
+    cfg.exclude_bibliography = true;
     cfg.exclude_quotes = false;
     cfg.exclude_insignificant_matches = true;
     cfg.min_distinct_meaningful_words = ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS;

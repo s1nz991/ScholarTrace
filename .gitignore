@@ -5,8 +5,11 @@ build/
 *.out
 scholartrace
 
-# Local toolchain binaries
+# Local toolchain binaries & optional Python semantic venv
 .tools/
+.semantic-venv/
+__pycache__/
+*.pyc
 
 # Node / Frontend build dependencies (compiled static bundle lives in web/)
 frontend/node_modules/

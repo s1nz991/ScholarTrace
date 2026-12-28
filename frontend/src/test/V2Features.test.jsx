@@ -11,10 +11,78 @@ const V2_REPORT = {
   created_at: '2026-12-01T10:00:00Z',
   submission_title: 'Attention Efficiency Analysis',
   submission_format: 'txt',
-  analysis_mode: 'online_assisted',
+  analysis_mode: 'unified',
   page_count: 1,
   disclaimer: 'Similarity is not definitive evidence of plagiarism.',
   highlighting_note: 'Highlights map to extracted text.',
+  references_coverage: {
+    total_extracted: 2,
+    matched_local_count: 1,
+    retrieved_full_text_count: 0,
+    full_text_available_count: 1,
+    metadata_only_paywalled_count: 1,
+    retrieval_failed_count: 0,
+    unresolved_count: 0,
+    coverage_percent: 50.0,
+    incomplete_coverage: true,
+    coverage_note: '1 of 2 cited references retrieved full text; 1 is paywalled.',
+    entries: [
+      {
+        index: 1,
+        citation_key: '[1]',
+        extracted_title: 'FlashAttention: IO-Aware Exact Attention',
+        resolved_title: 'FlashAttention: IO-Aware Exact Attention',
+        authors: 'Tri Dao',
+        year: 2022,
+        doi: '10.48550/arXiv.2205.14135',
+        status: 'matched_local',
+        source_url: 'https://arxiv.org/abs/2205.14135',
+      },
+      {
+        index: 2,
+        citation_key: '[2]',
+        extracted_title: 'Closed Publisher Sensor Survey',
+        resolved_title: 'Closed Publisher Sensor Survey',
+        authors: 'A. Researcher',
+        year: 2020,
+        doi: '10.1109/JSEN.2020.000001',
+        status: 'metadata_only_paywalled',
+        detail: 'Metadata resolved; full text is paywalled.',
+      },
+    ],
+  },
+  semantic_review: {
+    embedding_backend: 'fastembed:BAAI/bge-small-en-v1.5',
+    dense_embeddings_active: true,
+    reviewed_passages_count: 10,
+    semantic_match_count: 1,
+    paraphrase_candidate_count: 1,
+    semantic_related_count: 0,
+    semantic_similarity_percent: 12.0,
+    max_cosine_similarity: 0.86,
+    avg_cosine_similarity: 0.86,
+    candidate_papers_checked: 16,
+    review_note: 'Semantic relatedness is reported separately from textual similarity.',
+  },
+  semantic_matches: [
+    {
+      semantic_id: 'sem_1',
+      doc_id: 'doc_2',
+      paper_title: 'Attention Is All You Need',
+      authors: ['Ashish Vaswani'],
+      year: 2017,
+      category: 'paraphrase_candidate',
+      cosine_similarity: 0.86,
+      citation_status: 'cited',
+      citation_marker: '[2]',
+      query_char_start: 59,
+      query_char_end: 91,
+      query_page_start: 1,
+      source_page_start: 2,
+      query_excerpt: 'Original commentary follows here.',
+      source_excerpt: 'Transformer architecture commentary from page 2.',
+    },
+  ],
   summary: {
     overall_similarity_percent: 45.0,
     exact_similarity_percent: 35.0,
@@ -110,6 +178,7 @@ const V2_REPORT = {
       alignment_ratio: 1.0,
       query_excerpt: 'Transformers are slow and memory-hungry on long sequences.',
       source_excerpt: 'Transformers are slow and memory-hungry on long sequences.',
+      citation_status: 'uncited',
     },
   ],
   submitted_text:
@@ -180,6 +249,17 @@ const V2_REPORT = {
       overlap_note:
         'Multiple sources match overlapping passages. Individual source percentages are NOT additive.',
     },
+    page_heatmap: [
+      {
+        page: 1,
+        char_start: 0,
+        char_end: 92,
+        eligible_words: 100,
+        matched_words: 45,
+        similarity_percent: 45.0,
+        primary_passage_id: 'm_1',
+      },
+    ],
     heatmap_segments: [
       {
         segment_index: 1,
@@ -262,20 +342,32 @@ describe('ScholarTrace V2 Features', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders ReportPage Detailed report & Analytics tabs, coverage panel, overlap notice, and heatmap navigation', () => {
+  it('renders ReportPage Detailed report, References coverage, Semantic review & Analytics tabs with all 6 charts', () => {
     render(<ReportPage report={V2_REPORT} />);
 
-    // Coverage transparency panel renders for online-assisted report
+    // Coverage transparency panel renders with incomplete coverage & semantic review
     expect(screen.getByTestId('coverage-panel')).toBeInTheDocument();
     expect(screen.getByText(/openalex, arxiv, crossref/i)).toBeInTheDocument();
+    expect(screen.getByTestId('semantic-review-section')).toBeInTheDocument();
+    expect(screen.getByTestId('semantic-similarity-value')).toHaveTextContent('12.0%');
 
-    // Switch to Analytics tab
+    // Switch to References tab and verify paywalled Upload PDF button
+    fireEvent.click(screen.getByRole('tab', { name: /References \(1\/2\)/i }));
+    expect(screen.getByTestId('references-coverage-panel')).toBeInTheDocument();
+    expect(screen.getByText('Paywalled / Metadata Only')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Upload PDF' })).toBeInTheDocument();
+
+    // Switch to Analytics tab and verify all 6 charts
     fireEvent.click(screen.getByRole('tab', { name: 'Analytics' }));
     expect(screen.getByTestId('report-analytics-view')).toBeInTheDocument();
     expect(screen.getByTestId('dist-exact-pct')).toHaveTextContent('35.00%');
     expect(screen.getByTestId('dist-modified-pct')).toHaveTextContent('10.00%');
     expect(screen.getByTestId('dist-unmatched-pct')).toHaveTextContent('55.00%');
     expect(screen.getByText(/does not prove originality/i)).toBeInTheDocument();
+    expect(screen.getByTestId('match-distribution-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('reference-coverage-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('page-heatmap-grid')).toBeInTheDocument();
+    expect(screen.getByTestId('analytics-semantic-review')).toBeInTheDocument();
 
     // Overlap accounting notice visible
     expect(screen.getByTestId('source-overlap-notice')).toHaveTextContent('NOT additive');
@@ -286,6 +378,7 @@ describe('ScholarTrace V2 Features', () => {
     fireEvent.click(screen.getByTestId('heatmap-segment-1'));
     expect(screen.getByTestId('highlighted-document')).toBeInTheDocument();
     expect(screen.getByTestId('passage-inspector')).toBeInTheDocument();
+    expect(screen.getByTestId('passage-citation-badge')).toHaveTextContent('Uncited');
   });
 
   it('handles HistoryPage empty history and single-report edge cases gracefully', () => {
@@ -377,28 +470,61 @@ describe('ScholarTrace V2 Features', () => {
     expect(screen.getByText('Full text available')).toBeInTheDocument();
   });
 
-  it('enforces explicit external search consent in Online-assisted mode on DashboardPage', async () => {
+  it('submits unified Analyze Document workflow without separate analysis mode buttons', async () => {
+    const onReportReady = vi.fn();
+    global.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/api/analyze/unified')) {
+        return {
+          ok: true,
+          json: async () => ({
+            job_id: 'job_unified_1',
+            status: 'running',
+            stage: 'extracting_references',
+            stage_label: 'Resolving references',
+            progress_percent: 25,
+          }),
+        };
+      }
+      if (String(url).includes('/api/analyze/jobs/job_unified_1')) {
+        return {
+          ok: true,
+          json: async () => ({
+            job_id: 'job_unified_1',
+            status: 'completed',
+            stage: 'completed',
+            progress_percent: 100,
+            report: V2_REPORT,
+          }),
+        };
+      }
+      return { ok: true, json: async () => ({}) };
+    });
+
     render(
       <DashboardPage
-        stats={{ total_papers: 15 }}
+        stats={{ total_papers: 648 }}
         recentReports={[]}
-        onReportReady={vi.fn()}
+        onReportReady={onReportReady}
         onOpenReport={vi.fn()}
         onNavigate={vi.fn()}
       />
     );
 
-    fireEvent.click(screen.getByRole('radio', { name: /Online-assisted analysis/i }));
-    expect(screen.getByTestId('online-consent-box')).toBeInTheDocument();
-
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText('Document text'), {
       target: { value: 'FlashAttention uses tiling to reduce GPU HBM memory reads and writes.' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Run online-assisted check' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Analyze Document' }));
 
-    expect(
-      await screen.findByText(/Please confirm consent before sending extracted keywords/i)
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(
+        '/api/analyze/unified',
+        expect.objectContaining({ method: 'POST' })
+      );
+    });
+    await waitFor(() => {
+      expect(onReportReady).toHaveBeenCalledWith(V2_REPORT);
+    });
   });
 
   it('renders Bulk import tab on RepositoryPage with presets, 10 disciplines, controls, and live telemetry', async () => {

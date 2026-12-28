@@ -12,6 +12,7 @@
 #include "st_merge_sort.h"
 #include "st_online_analysis.h"
 #include "st_passage_matcher.h"
+#include "st_reference_extractor.h"
 #include "st_report.h"
 #include "st_repository.h"
 #include "st_rolling_hash.h"
@@ -1744,6 +1745,86 @@ static int test_30_false_positive_stopword_and_coherence_regressions(void) {
     return 0;
 }
 
+/* Test 31: IEEE/numbered reference extraction, bibliography exclusion with Appendix preservation, and citation detection */
+static int test_31_reference_extraction_appendix_and_citation_attribution(void) {
+    const char *doc =
+        "I. INTRODUCTION\n"
+        "Electronic noses exhibit long-term drift as reported by Vergara et al. [1] and analyzed in [2]-[4].\n"
+        "Another study by Pedregosa (2011) proposed scikit-learn for reproducible pipelines.\n\n"
+        "VI. REFERENCES\n"
+        "[1] A. Vergara, S. Vembu, T. Ayhan, M. A. Ryan, M. L. Homer, and R. Huerta, "
+        "\"Chemical gas sensor drift compensation using classifier ensembles,\" Sensors and Actuators B, vol. 166, pp. 320-329, 2012. doi:10.1016/j.snb.2012.01.074\n"
+        "[2] I. Guyon and A. Elisseeff, \"An introduction to variable and feature selection,\" JMLR, vol. 3, pp. 1157-1182, 2003.\n"
+        "[3] F. Pedregosa et al., \"Scikit-learn: Machine learning in Python,\" JMLR, vol. 12, pp. 2825-2830, 2011. arXiv:1201.0490\n\n"
+        "APPENDIX A: SUPPLEMENTARY DERIVATION\n"
+        "This appendix contains substantive mathematical proofs that must remain eligible for similarity detection.\n";
+
+    /* 1. Bibliography span excludes VI. REFERENCES but stops before APPENDIX A */
+    size_t bs = 0, be = 0;
+    ASSERT_TRUE(st_detect_bibliography_span(doc, strlen(doc), &bs, &be), "bib span detected");
+    const char *app_ptr = strstr(doc, "APPENDIX A");
+    ASSERT_TRUE(app_ptr != NULL, "appendix present");
+    ASSERT_TRUE(be <= (size_t)(app_ptr - doc), "bib span ends before Appendix");
+
+    StTokenizedDoc td;
+    ASSERT_TRUE(st_tokenize_text(doc, "ref_test", true, false, &td) == 0, "tokenize with bib exclusion");
+    ASSERT_TRUE(td.excluded_bib_count >= 30, "bibliography tokens excluded");
+    bool appendix_tok_eligible = false;
+    for (size_t i = 0; i < td.token_count; i++) {
+        if (strcmp(td.tokens[i].normalized, "substantive") == 0 && td.tokens[i].eligible) {
+            appendix_tok_eligible = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(appendix_tok_eligible, "appendix token remains eligible");
+    st_tokenized_doc_free(&td);
+
+    /* 2. Reference extractor parses all 3 IEEE references accurately */
+    StExtractedRef *refs = NULL;
+    size_t ref_count = 0;
+    ASSERT_TRUE(st_extract_references(doc, strlen(doc), &refs, &ref_count) == 0, "extract references");
+    ASSERT_TRUE(ref_count == 3, "extracted 3 IEEE references");
+    ASSERT_TRUE(refs[0].has_year && refs[0].year == 2012, "ref 1 year == 2012");
+    ASSERT_TRUE(refs[0].doi && strstr(refs[0].doi, "10.1016/j.snb.2012.01.074") != NULL, "ref 1 DOI extracted");
+    ASSERT_TRUE(refs[0].title && strstr(refs[0].title, "Chemical gas sensor drift compensation") != NULL, "ref 1 title extracted");
+    ASSERT_TRUE(refs[1].has_year && refs[1].year == 2003, "ref 2 year == 2003");
+    ASSERT_TRUE(refs[2].arxiv_id && strstr(refs[2].arxiv_id, "1201.0490") != NULL, "ref 3 arXiv ID extracted");
+
+    /* 3. Reference match confidence rejects bogus matches & accepts true match */
+    double conf_good = st_reference_match_confidence(
+        &refs[0],
+        "Chemical gas sensor drift compensation using classifier ensembles",
+        "Alexander Vergara, Shankar Vembu",
+        1, 2012
+    );
+    double conf_bad = st_reference_match_confidence(
+        &refs[0],
+        "Medieval European Architecture and Cathedral Vaults",
+        "John Smith",
+        1, 1998
+    );
+    ASSERT_TRUE(conf_good >= 0.85, "true reference match has high confidence");
+    ASSERT_TRUE(conf_bad < 0.25, "unrelated paper has low confidence");
+
+    /* 4. Citation attribution detects numeric bracket and author-year citations */
+    const char *p1 = strstr(doc, "Electronic noses exhibit");
+    const char *p2 = strstr(doc, "Another study by Pedregosa");
+    const char *p3 = strstr(doc, "This appendix contains");
+    char marker[64] = {0};
+    ASSERT_TRUE(st_detect_passage_citation(doc, strlen(doc), (size_t)(p1 - doc), (size_t)(p1 - doc) + 60,
+                                           1, "Vergara", 2012, marker, sizeof(marker)),
+                "detects numeric [1] citation");
+    ASSERT_TRUE(st_detect_passage_citation(doc, strlen(doc), (size_t)(p2 - doc), (size_t)(p2 - doc) + 60,
+                                           0, "Pedregosa", 2011, marker, sizeof(marker)),
+                "detects author-year citation");
+    ASSERT_TRUE(!st_detect_passage_citation(doc, strlen(doc), (size_t)(p3 - doc), (size_t)(p3 - doc) + 60,
+                                            1, "Vergara", 2012, marker, sizeof(marker)),
+                "uncited passage returns false");
+
+    st_extracted_refs_free(refs, ref_count);
+    return 0;
+}
+
 int main(void) {
     printf("=== ScholarTrace ISO C17 Automated Test Suite ===\n");
     RUN_TEST(test_01_identical_documents);
@@ -1772,6 +1853,7 @@ int main(void) {
     RUN_TEST(test_28_core_and_europe_pmc_parsers_and_jats_xml);
     RUN_TEST(test_29_lru_bounded_cache_checkpoints_and_thread_safety);
     RUN_TEST(test_30_false_positive_stopword_and_coherence_regressions);
+    RUN_TEST(test_31_reference_extraction_appendix_and_citation_attribution);
 
     printf("------------------------------------------------\n");
     printf("C17 Test Results: %d passed, %d failed (total %d)\n", g_passed, g_failed, g_passed + g_failed);

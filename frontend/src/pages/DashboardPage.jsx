@@ -1,18 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  analyzeSubmission,
-  cancelOnlineAnalysisJob,
-  fetchOnlineAnalysisJob,
-  startOnlineAnalysis,
+  cancelAnalysisJob,
+  fetchAnalysisJob,
+  startUnifiedAnalysis,
 } from '../services/api';
 
-const ONLINE_STAGES = [
+const UNIFIED_STAGES = [
   { id: 'processing_document', label: 'Processing document' },
+  { id: 'extracting_references', label: 'Resolving references' },
   { id: 'searching_databases', label: 'Searching academic databases' },
-  { id: 'retrieving_papers', label: 'Retrieving candidate papers' },
-  { id: 'indexing_full_text', label: 'Indexing available full text' },
-  { id: 'comparing_documents', label: 'Comparing documents' },
-  { id: 'generating_report', label: 'Generating report' },
+  { id: 'retrieving_papers', label: 'Retrieving open-access full text' },
+  { id: 'comparing_documents', label: 'Comparing sources & semantics' },
+  { id: 'generating_report', label: 'Generating consolidated report' },
 ];
 
 function formatShortDate(isoString) {
@@ -35,10 +34,7 @@ export default function DashboardPage({
   onOpenReport,
   onNavigate,
 }) {
-  const [mode, setMode] = useState('paste'); // 'paste' | 'upload'
-  const [analysisMode, setAnalysisMode] = useState('local'); // 'local' | 'online_assisted'
-  const [consentExternal, setConsentExternal] = useState(false);
-
+  const [inputMode, setInputMode] = useState('paste'); // 'paste' | 'upload'
   const [title, setTitle] = useState('');
   const [pastedText, setPastedText] = useState('');
   const [selectedFile, setSelectedFile] = useState(null);
@@ -46,21 +42,25 @@ export default function DashboardPage({
 
   const [showSettings, setShowSettings] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
+
+  // Unified detection defaults
+  const [excludeBibliography, setExcludeBibliography] = useState(true);
+  const [excludeQuotes, setExcludeQuotes] = useState(false);
+  const [excludeInsignificantMatches, setExcludeInsignificantMatches] = useState(true);
+  const [enableLcs, setEnableLcs] = useState(true);
+  const [enableSemantic, setEnableSemantic] = useState(true);
+  const [enableOnlineDiscovery, setEnableOnlineDiscovery] = useState(true);
+  const [minPassageLength, setMinPassageLength] = useState(8);
+
+  // Advanced settings
   const [k, setK] = useState(5);
   const [w, setW] = useState(4);
-  const [minPassageLength, setMinPassageLength] = useState(8);
-  const [enableLcs, setEnableLcs] = useState(true);
-  const [excludeInsignificantMatches, setExcludeInsignificantMatches] = useState(true);
-  const [excludeBibliography, setExcludeBibliography] = useState(false);
-  const [excludeQuotes, setExcludeQuotes] = useState(false);
-
-  // Conservative online analysis limits
-  const [maxQueries, setMaxQueries] = useState(4);
-  const [maxDownloads, setMaxDownloads] = useState(5);
-  const [timeoutSec, setTimeoutSec] = useState(60);
+  const [maxRefDownloads, setMaxRefDownloads] = useState(18);
+  const [maxOnlineDownloads, setMaxOnlineDownloads] = useState(8);
+  const [timeoutSec, setTimeoutSec] = useState(120);
 
   const [loading, setLoading] = useState(false);
-  const [onlineJob, setOnlineJob] = useState(null);
+  const [jobState, setJobState] = useState(null);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState('');
   const pollTimerRef = useRef(null);
@@ -94,11 +94,11 @@ export default function DashboardPage({
     }
   }
 
-  async function handleCancelOnline() {
-    if (!onlineJob?.job_id) return;
+  async function handleCancelAnalysis() {
+    if (!jobState?.job_id) return;
     setCancelling(true);
     try {
-      await cancelOnlineAnalysisJob(onlineJob.job_id);
+      await cancelAnalysisJob(jobState.job_id);
     } catch {
       // Polling will reflect final state
     }
@@ -109,9 +109,9 @@ export default function DashboardPage({
     setError('');
 
     const formData = new FormData();
-    if (mode === 'upload') {
+    if (inputMode === 'upload') {
       if (!selectedFile) {
-        setError('Please select a PDF, DOCX, or TXT document to check.');
+        setError('Please select a PDF, DOCX, or TXT document to analyze.');
         return;
       }
       formData.append('file', selectedFile);
@@ -120,7 +120,7 @@ export default function DashboardPage({
       }
     } else {
       if (!pastedText.trim()) {
-        setError('Please paste document text to check.');
+        setError('Please paste document text to analyze.');
         return;
       }
       formData.append('text', pastedText);
@@ -131,161 +131,92 @@ export default function DashboardPage({
     formData.append('w', String(w));
     formData.append('min_passage_length', String(minPassageLength));
     formData.append('enable_lcs', String(enableLcs));
+    formData.append('enable_semantic', String(enableSemantic));
+    formData.append('enable_online_discovery', String(enableOnlineDiscovery));
     formData.append('exclude_insignificant_matches', String(excludeInsignificantMatches));
     formData.append('exclude_bibliography', String(excludeBibliography));
     formData.append('exclude_quotes', String(excludeQuotes));
+    formData.append('max_ref_downloads', String(maxRefDownloads));
+    formData.append('max_downloads', String(maxOnlineDownloads));
+    formData.append('timeout_sec', String(timeoutSec));
 
-    if (analysisMode === 'online_assisted') {
-      if (!consentExternal) {
-        setError(
-          'Please confirm consent before sending extracted keywords and distinctive phrases to external academic search providers.'
-        );
-        return;
-      }
-      formData.append('consent_external_search', 'true');
-      formData.append('max_queries', String(maxQueries));
-      formData.append('max_downloads', String(maxDownloads));
-      formData.append('timeout_sec', String(timeoutSec));
-
-      setLoading(true);
-      setCancelling(false);
-      try {
-        const started = await startOnlineAnalysis(formData);
-        setOnlineJob(started);
-        stopPolling();
-        pollTimerRef.current = setInterval(async () => {
-          try {
-            const snap = await fetchOnlineAnalysisJob(started.job_id);
-            setOnlineJob(snap);
-            if (snap.status === 'completed' && snap.report) {
-              stopPolling();
-              setLoading(false);
-              setCancelling(false);
-              setOnlineJob(null);
-              onReportReady(snap.report);
-            } else if (
-              snap.status === 'cancelled' ||
-              snap.status === 'failed' ||
-              snap.status === 'timed_out'
-            ) {
-              stopPolling();
-              setLoading(false);
-              setCancelling(false);
-              setError(
-                snap.status === 'cancelled'
-                  ? 'Online-assisted analysis was cancelled.'
-                  : snap.error || 'Online-assisted analysis failed.'
-              );
-            }
-          } catch (pollErr) {
+    setLoading(true);
+    setCancelling(false);
+    try {
+      const started = await startUnifiedAnalysis(formData);
+      setJobState(started);
+      stopPolling();
+      pollTimerRef.current = setInterval(async () => {
+        try {
+          const snap = await fetchAnalysisJob(started.job_id);
+          setJobState(snap);
+          if (snap.status === 'completed' && snap.report) {
             stopPolling();
             setLoading(false);
             setCancelling(false);
-            setError(pollErr.message || 'Lost connection while tracking online analysis progress.');
+            setJobState(null);
+            onReportReady(snap.report);
+          } else if (
+            snap.status === 'cancelled' ||
+            snap.status === 'failed' ||
+            snap.status === 'timed_out'
+          ) {
+            stopPolling();
+            setLoading(false);
+            setCancelling(false);
+            setError(
+              snap.status === 'cancelled'
+                ? 'Document analysis was cancelled.'
+                : snap.error || 'Document analysis failed.'
+            );
           }
-        }, 700);
-      } catch (err) {
-        setLoading(false);
-        setOnlineJob(null);
-        setError(err.message || 'Could not start online-assisted analysis.');
-      }
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const report = await analyzeSubmission(formData);
-      onReportReady(report);
+        } catch (pollErr) {
+          stopPolling();
+          setLoading(false);
+          setCancelling(false);
+          setError(pollErr.message || 'Lost connection while tracking analysis progress.');
+        }
+      }, 700);
     } catch (err) {
-      setError(err.message || 'Similarity check failed.');
-    } finally {
       setLoading(false);
+      setJobState(null);
+      setError(err.message || 'Could not start document analysis.');
     }
   }
 
   const activeStageIndex = useMemo(() => {
-    if (!onlineJob?.stage) return -1;
-    if (onlineJob.stage === 'completed') return ONLINE_STAGES.length;
-    return ONLINE_STAGES.findIndex((s) => s.id === onlineJob.stage);
-  }, [onlineJob]);
+    if (!jobState?.stage) return -1;
+    if (jobState.stage === 'completed') return UNIFIED_STAGES.length;
+    if (jobState.stage === 'indexing_full_text') {
+      return UNIFIED_STAGES.findIndex((s) => s.id === 'retrieving_papers');
+    }
+    return UNIFIED_STAGES.findIndex((s) => s.id === jobState.stage);
+  }, [jobState]);
 
   return (
     <div className="page-narrow">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Check a document</h1>
+          <h1 className="page-title">Analyze Document</h1>
           <p className="page-subtitle">
-            Compare your document against the indexed academic repository.
+            Searches your local repository ({stats ? stats.total_papers.toLocaleString() : '—'} indexed
+            papers), resolves cited references, discovers accessible open-access sources, and generates
+            one consolidated similarity report.
           </p>
         </div>
       </div>
 
-      {stats && stats.total_papers === 0 && analysisMode === 'local' && (
-        <div className="notice" role="status">
-          The reference repository is currently empty. Add papers in the{' '}
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => onNavigate('repository')}
-          >
-            Repository
-          </button>{' '}
-          or switch to <strong>Online-assisted analysis</strong> below.
-        </div>
-      )}
-
-      {/* Main Document Submission Form */}
-      <section className="panel" aria-label="Check a document">
-        {/* Analysis Mode Selector: Local vs Online-assisted */}
-        <div className="form-group">
-          <span className="form-label">Analysis mode</span>
-          <div className="mode-selector" role="radiogroup" aria-label="Analysis mode">
-            <button
-              type="button"
-              role="radio"
-              aria-checked={analysisMode === 'local'}
-              className={`mode-card ${analysisMode === 'local' ? 'active' : ''}`}
-              disabled={loading}
-              onClick={() => {
-                setAnalysisMode('local');
-                setError('');
-              }}
-            >
-              <div className="mode-card-title">Local analysis</div>
-              <div className="mode-card-desc">
-                Fast offline comparison against locally indexed repository papers (
-                {stats ? stats.total_papers : '—'} papers).
-              </div>
-            </button>
-            <button
-              type="button"
-              role="radio"
-              aria-checked={analysisMode === 'online_assisted'}
-              className={`mode-card ${analysisMode === 'online_assisted' ? 'active' : ''}`}
-              disabled={loading}
-              onClick={() => {
-                setAnalysisMode('online_assisted');
-                setError('');
-              }}
-            >
-              <div className="mode-card-title">Online-assisted analysis</div>
-              <div className="mode-card-desc">
-                Searches OpenAlex, arXiv & Crossref using extracted phrases, retrieves open-access
-                full text, indexes, and compares.
-              </div>
-            </button>
-          </div>
-        </div>
-
+      {/* Main Unified Document Submission Form */}
+      <section className="panel" aria-label="Analyze Document">
         <div className="tab-bar" role="tablist">
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'paste'}
-            className={`tab-btn ${mode === 'paste' ? 'active' : ''}`}
+            aria-selected={inputMode === 'paste'}
+            className={`tab-btn ${inputMode === 'paste' ? 'active' : ''}`}
             disabled={loading}
             onClick={() => {
-              setMode('paste');
+              setInputMode('paste');
               setError('');
             }}
           >
@@ -294,11 +225,11 @@ export default function DashboardPage({
           <button
             type="button"
             role="tab"
-            aria-selected={mode === 'upload'}
-            className={`tab-btn ${mode === 'upload' ? 'active' : ''}`}
+            aria-selected={inputMode === 'upload'}
+            className={`tab-btn ${inputMode === 'upload' ? 'active' : ''}`}
             disabled={loading}
             onClick={() => {
-              setMode('upload');
+              setInputMode('upload');
               setError('');
             }}
           >
@@ -328,7 +259,7 @@ export default function DashboardPage({
             />
           </div>
 
-          {mode === 'paste' ? (
+          {inputMode === 'paste' ? (
             <div className="form-group">
               <div className="form-label-row">
                 <label className="form-label" htmlFor="submission-text">
@@ -343,7 +274,7 @@ export default function DashboardPage({
                 className="textarea"
                 value={pastedText}
                 onChange={(e) => setPastedText(e.target.value)}
-                placeholder="Paste manuscript text, sections, or excerpts here..."
+                placeholder="Paste research paper text, sections, or excerpts here..."
                 disabled={loading}
               />
             </div>
@@ -399,31 +330,10 @@ export default function DashboardPage({
                     Choose a PDF, DOCX, or TXT file
                   </div>
                   <div style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-                    Multi-page PDF files preserve page numbers for passage review.
+                    Extracts text, page boundaries, and bibliography entries automatically.
                   </div>
                 </label>
               )}
-            </div>
-          )}
-
-          {/* Privacy Consent Box for Online-Assisted Mode */}
-          {analysisMode === 'online_assisted' && (
-            <div className="consent-box" data-testid="online-consent-box">
-              <label className="checkbox-label" style={{ alignItems: 'flex-start' }}>
-                <input
-                  type="checkbox"
-                  checked={consentExternal}
-                  disabled={loading}
-                  onChange={(e) => setConsentExternal(e.target.checked)}
-                  style={{ marginTop: 3 }}
-                />
-                <span>
-                  <strong>External search consent:</strong> I consent to sending short extracted
-                  keywords and distinctive phrases (never the full submitted document) to external
-                  academic search APIs (OpenAlex, arXiv, Crossref) to locate legally accessible
-                  open-access full-text papers.
-                </span>
-              </label>
             </div>
           )}
 
@@ -445,6 +355,14 @@ export default function DashboardPage({
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
+                      checked={excludeBibliography}
+                      onChange={(e) => setExcludeBibliography(e.target.checked)}
+                    />
+                    Exclude bibliography section (preserves appendix)
+                  </label>
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
                       checked={enableLcs}
                       onChange={(e) => setEnableLcs(e.target.checked)}
                     />
@@ -453,18 +371,18 @@ export default function DashboardPage({
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
-                      checked={excludeInsignificantMatches}
-                      onChange={(e) => setExcludeInsignificantMatches(e.target.checked)}
+                      checked={enableSemantic}
+                      onChange={(e) => setEnableSemantic(e.target.checked)}
                     />
-                    Exclude insignificant matches (stop words &amp; short boilerplate)
+                    Semantic paraphrase review (separate metric)
                   </label>
                   <label className="checkbox-label">
                     <input
                       type="checkbox"
-                      checked={excludeBibliography}
-                      onChange={(e) => setExcludeBibliography(e.target.checked)}
+                      checked={excludeInsignificantMatches}
+                      onChange={(e) => setExcludeInsignificantMatches(e.target.checked)}
                     />
-                    Exclude bibliography section
+                    Exclude insignificant matches (stop words &amp; common academic phrases)
                   </label>
                   <label className="checkbox-label">
                     <input
@@ -491,55 +409,6 @@ export default function DashboardPage({
                   />
                 </div>
 
-                {analysisMode === 'online_assisted' && (
-                  <div className="advanced-subsection">
-                    <div className="form-grid-3">
-                      <div>
-                        <label className="form-label" htmlFor="online-max-queries">
-                          Max search queries (1–8)
-                        </label>
-                        <input
-                          id="online-max-queries"
-                          type="number"
-                          min={1}
-                          max={8}
-                          className="input"
-                          value={maxQueries}
-                          onChange={(e) => setMaxQueries(Number(e.target.value))}
-                        />
-                      </div>
-                      <div>
-                        <label className="form-label" htmlFor="online-max-downloads">
-                          Max OA downloads (1–12)
-                        </label>
-                        <input
-                          id="online-max-downloads"
-                          type="number"
-                          min={1}
-                          max={12}
-                          className="input"
-                          value={maxDownloads}
-                          onChange={(e) => setMaxDownloads(Number(e.target.value))}
-                        />
-                      </div>
-                      <div>
-                        <label className="form-label" htmlFor="online-timeout">
-                          Time budget (seconds)
-                        </label>
-                        <input
-                          id="online-timeout"
-                          type="number"
-                          min={10}
-                          max={180}
-                          className="input"
-                          value={timeoutSec}
-                          onChange={(e) => setTimeoutSec(Number(e.target.value))}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 <div className="advanced-subsection">
                   <button
                     type="button"
@@ -552,34 +421,93 @@ export default function DashboardPage({
                   </button>
 
                   {showAdvanced && (
-                    <div className="form-grid-3" style={{ marginTop: 12 }}>
-                      <div>
-                        <label className="form-label" htmlFor="param-k">
-                          k-gram size (k)
+                    <div style={{ marginTop: 12 }}>
+                      <div className="checkbox-stack" style={{ marginBottom: 12 }}>
+                        <label className="checkbox-label">
+                          <input
+                            type="checkbox"
+                            checked={enableOnlineDiscovery}
+                            onChange={(e) => setEnableOnlineDiscovery(e.target.checked)}
+                          />
+                          Search external academic databases (OpenAlex, Crossref, arXiv, Europe PMC,
+                          Semantic Scholar, CORE, Unpaywall)
                         </label>
-                        <input
-                          id="param-k"
-                          type="number"
-                          min={2}
-                          max={12}
-                          className="input"
-                          value={k}
-                          onChange={(e) => setK(Number(e.target.value))}
-                        />
                       </div>
-                      <div>
-                        <label className="form-label" htmlFor="param-w">
-                          Winnowing window (w)
-                        </label>
-                        <input
-                          id="param-w"
-                          type="number"
-                          min={1}
-                          max={12}
-                          className="input"
-                          value={w}
-                          onChange={(e) => setW(Number(e.target.value))}
-                        />
+
+                      <div className="form-grid-3">
+                        <div>
+                          <label className="form-label" htmlFor="param-ref-dl">
+                            Max reference downloads
+                          </label>
+                          <input
+                            id="param-ref-dl"
+                            type="number"
+                            min={0}
+                            max={40}
+                            className="input"
+                            value={maxRefDownloads}
+                            onChange={(e) => setMaxRefDownloads(Number(e.target.value))}
+                          />
+                        </div>
+                        <div>
+                          <label className="form-label" htmlFor="param-online-dl">
+                            Max uncited OA downloads
+                          </label>
+                          <input
+                            id="param-online-dl"
+                            type="number"
+                            min={0}
+                            max={20}
+                            className="input"
+                            value={maxOnlineDownloads}
+                            onChange={(e) => setMaxOnlineDownloads(Number(e.target.value))}
+                          />
+                        </div>
+                        <div>
+                          <label className="form-label" htmlFor="param-timeout">
+                            Time budget (seconds)
+                          </label>
+                          <input
+                            id="param-timeout"
+                            type="number"
+                            min={15}
+                            max={300}
+                            className="input"
+                            value={timeoutSec}
+                            onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-3" style={{ marginTop: 12 }}>
+                        <div>
+                          <label className="form-label" htmlFor="param-k">
+                            k-gram size (k)
+                          </label>
+                          <input
+                            id="param-k"
+                            type="number"
+                            min={2}
+                            max={12}
+                            className="input"
+                            value={k}
+                            onChange={(e) => setK(Number(e.target.value))}
+                          />
+                        </div>
+                        <div>
+                          <label className="form-label" htmlFor="param-w">
+                            Winnowing window (w)
+                          </label>
+                          <input
+                            id="param-w"
+                            type="number"
+                            min={1}
+                            max={12}
+                            className="input"
+                            value={w}
+                            onChange={(e) => setW(Number(e.target.value))}
+                          />
+                        </div>
                       </div>
                     </div>
                   )}
@@ -588,46 +516,43 @@ export default function DashboardPage({
             )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <button type="submit" className="btn btn-primary" disabled={loading}>
-              {loading
-                ? analysisMode === 'online_assisted'
-                  ? 'Running online-assisted check…'
-                  : 'Checking similarity…'
-                : analysisMode === 'online_assisted'
-                ? 'Run online-assisted check'
-                : 'Check similarity'}
+              {loading ? 'Analyzing document…' : 'Analyze Document'}
             </button>
+            <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+              Compares local repository, cited references, and accessible open-access literature in one run.
+            </span>
           </div>
         </form>
 
-        {/* Live 6-Stage Progress & Cancellation Panel for Online-Assisted Jobs */}
-        {onlineJob && loading && (
-          <div className="progress-panel" role="status" aria-live="polite" data-testid="online-progress-panel">
+        {/* Live Unified Pipeline Progress & Cancellation Panel */}
+        {jobState && loading && (
+          <div className="progress-panel" role="status" aria-live="polite" data-testid="unified-progress-panel">
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
               <div>
-                <strong>{onlineJob.stage_label || 'Running analysis'}</strong>{' '}
+                <strong>{jobState.stage_label || 'Analyzing document'}</strong>{' '}
                 <span style={{ color: 'var(--text-secondary)', fontSize: '0.82rem' }}>
-                  ({onlineJob.progress_percent ?? 0}% ·{' '}
-                  {((onlineJob.elapsed_ms || 0) / 1000).toFixed(1)}s)
+                  ({jobState.progress_percent ?? 0}% ·{' '}
+                  {((jobState.elapsed_ms || 0) / 1000).toFixed(1)}s)
                 </span>
               </div>
               <button
                 type="button"
                 className="btn-danger-text"
                 disabled={cancelling}
-                onClick={handleCancelOnline}
+                onClick={handleCancelAnalysis}
               >
                 {cancelling ? 'Cancelling…' : 'Cancel analysis'}
               </button>
             </div>
 
             <div style={{ fontSize: '0.83rem', color: 'var(--text-secondary)', marginTop: 4 }}>
-              {onlineJob.stage_detail}
+              {jobState.stage_detail}
             </div>
 
             <div className="stage-list">
-              {ONLINE_STAGES.map((st, idx) => {
+              {UNIFIED_STAGES.map((st, idx) => {
                 const cls =
                   idx < activeStageIndex ? 'done' : idx === activeStageIndex ? 'active' : '';
                 return (
@@ -639,24 +564,29 @@ export default function DashboardPage({
               })}
             </div>
 
-            {onlineJob.coverage && (
+            {jobState.coverage && (
               <div className="coverage-metrics">
+                {jobState.coverage.references_total > 0 && (
+                  <span>
+                    References full text:{' '}
+                    <strong>
+                      {jobState.coverage.references_accessible ?? 0} / {jobState.coverage.references_total}
+                    </strong>
+                  </span>
+                )}
                 <span>
-                  Candidates discovered:{' '}
-                  <strong>{onlineJob.coverage.candidates_discovered ?? 0}</strong>
+                  Online candidates:{' '}
+                  <strong>{jobState.coverage.unique_candidates ?? 0}</strong>
                 </span>
                 <span>
-                  Unique candidates: <strong>{onlineJob.coverage.unique_candidates ?? 0}</strong>
+                  Retrieved: <strong>{jobState.coverage.papers_retrieved ?? 0}</strong>
                 </span>
                 <span>
-                  Retrieved: <strong>{onlineJob.coverage.papers_retrieved ?? 0}</strong>
+                  Newly indexed: <strong>{jobState.coverage.papers_newly_indexed ?? 0}</strong>
                 </span>
                 <span>
-                  Newly indexed: <strong>{onlineJob.coverage.papers_newly_indexed ?? 0}</strong>
-                </span>
-                <span>
-                  Unavailable/failed:{' '}
-                  <strong>{onlineJob.coverage.papers_inaccessible_or_failed ?? 0}</strong>
+                  Paywalled / unavailable:{' '}
+                  <strong>{jobState.coverage.papers_inaccessible_or_failed ?? 0}</strong>
                 </span>
               </div>
             )}

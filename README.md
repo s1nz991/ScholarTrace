@@ -1,46 +1,41 @@
-# ScholarTrace V2 — ISO C17 Academic Search, Similarity Detection & Report Analytics
+# ScholarTrace V3 — Unified Academic Similarity, Source Discovery & Hybrid NLP Engine
 
-**ScholarTrace V2** is a standalone **ISO C17** academic paper similarity detection engine, global open-access research discovery catalog, report analytics system, terminal CLI, and embedded web server engineered around classic **Data Structures and Algorithms (DSA)**.
+**ScholarTrace** is a standalone **ISO C17 + Hybrid NLP** academic research paper similarity and plagiarism review system, global open-access source discovery engine, report analytics dashboard, terminal CLI, and embedded web server.
 
 A single compiled C17 binary (`./scholartrace`) powers:
-- **Unified Web Server Mode** (`./scholartrace serve --port 8080` at **`http://127.0.0.1:8080`**): serves both the compiled static React UI (`web/`) and all `/api/*` REST endpoints from a single C process with **zero Python or Node.js runtime dependencies**.
-- **Standalone Terminal CLI Mode** (no browser required): analyze PDF, DOCX, TXT, or pasted text in local-only or online-assisted mode, discover papers across OpenAlex/arXiv/Crossref, manage the SQLite paper repository, and trace the DSA pipeline.
+- **Unified Web Application** (`./launch.sh` on Ubuntu or `./scholartrace serve --port 8080` at **`http://127.0.0.1:8080`**): serves the compiled static React UI (`web/`) and all `/api/*` REST endpoints from a single C process with an optional local Python semantic embedding helper (`scripts/hybrid_nlp_engine.py`).
+- **One Unified Analyze Document Workflow**: Automatically searches the local SQLite repository, extracts and resolves the submitted paper's bibliography references (OpenAlex, Crossref, arXiv, Europe PMC, Semantic Scholar, CORE, Unpaywall), discovers additional uncited open-access sources using distinctive phrases, retrieves legally accessible full text, runs hybrid lexical + sequence-alignment + semantic comparison, and generates one consolidated report.
+- **Standalone Terminal CLI Mode** (no browser required): run unified or offline analysis on PDF, DOCX, TXT, or pasted text, manage the SQLite paper repository, and run automated benchmarks.
 
-> **Academic Integrity & Coverage Notice**: Similarity percentages measure lexical overlap strictly against full-text papers actually compared in the local repository (plus any legally accessible open-access papers retrieved and indexed during online-assisted analysis). Unmatched content does **not** prove originality, a paper existing in an external catalog does **not** mean its full text was analyzed, and ScholarTrace does **not** claim exhaustive internet-wide coverage or guaranteed plagiarism detection.
+> **Academic Integrity & Coverage Notice**: Textual similarity percentages measure deduplicated lexical overlap strictly against full-text papers actually compared in the local repository plus legally accessible open-access papers retrieved during analysis. Finding metadata or an abstract never counts as full-text retrieval. Paywalled references are never bypassed; users may upload legally obtained PDFs directly into the Repository. Semantic relatedness is reported separately for human review and shared subject matter alone is not classified as plagiarism.
 
 ---
 
-## What's New in ScholarTrace V2
+## Key Capabilities
 
-### 1. Comprehensive Report & Document Content Analytics
-Each similarity report includes two tabs — **Detailed report** and **Analytics** — plus aggregate **Report History Analytics** on the History page:
-- **Similarity Distribution (Donut Chart + Table)**: Mutually exclusive breakdown of **Exact matching content**, **Modified matching content**, and **Unmatched content** summing to exactly `100.00%` (computed via largest-remainder basis-point normalization; unmatched content is never labeled original).
-- **Source Contribution (Horizontal Bar Chart + Overlap Accounting)**: Ranks matching papers by matching word count and similarity percentage, separates words unique to each source vs. shared across sources, and explicitly warns when overlapping matches make individual source percentages non-additive.
-- **Document Similarity Heatmap**: Divides the submitted document into positional segments with color intensity encoding similarity concentration; clicking any segment navigates directly to the corresponding passage in the Detailed report tab.
-- **Paragraph-Level Analysis (Bar Chart + Table)**: Detects real paragraph boundaries from tracked character offsets and verified matching intervals, reporting paragraph number, page, eligible words, matching words, and similarity percentage.
-- **Document Content Analytics**: Total words, eligible words, UTF-8 character counts (with/without spaces), sentences, paragraphs, unique words, average sentence length, vocabulary diversity (type-token ratio), most frequent words, top 15 stop-word-filtered keywords (counted via C separate-chaining hash table and sorted with explicit Merge Sort), longest verified matching passage, and distinct matching sources.
-- **Report History Analytics** (`GET /api/reports/analytics`): Chronological similarity trend over time, total analyzed documents, average/highest/lowest similarity percentages, and frequently matched sources (handles empty and single-report histories cleanly). Older V1 saved reports automatically hydrate analytics on read and JSON export.
+### 1. Unified Analyze Document Workflow (`POST /api/analyze/unified`)
+All legacy separate modes (Local Analysis, Online-Assisted Analysis, Manual Literature Review, Automatic Reference Check) are merged into a single **Analyze Document** flow:
+- **Bibliography Extraction & 3-Pass Resolution** (`src/reference_extractor.c`, `src/online_analysis.c`): Parses IEEE `[1]`, numbered `1.`, and author-year citations (handling wrapped PDF lines, DOIs, arXiv IDs, years, and author surnames), matches against the local SQLite repository first, resolves remaining entries across OpenAlex/Crossref/arXiv/Europe PMC, retrieves legal OA full texts (arXiv PDFs, Europe PMC JATS XML, OpenAlex multi-location OA PDFs, institutional repository `citation_pdf_url` links, Unpaywall), and explicitly flags paywalled or unavailable references with an inline **Upload PDF** button.
+- **Hybrid Lexical + Semantic Detection** (`src/passage_matcher.c`, `src/lcs.c`, `src/hybrid_engine.c`, `scripts/hybrid_nlp_engine.py`):
+  - Exact phrase matching + 61-bit Rabin–Karp rolling hash & monotonic-deque Winnowing inverted index for fast candidate discovery.
+  - Bounded DP sequence alignment + sentence-level stem-aware alignment for modified passages.
+  - Local dense semantic embeddings (`fastembed` with `BAAI/bge-small-en-v1.5` or `sentence-transformers` with `all-MiniLM-L6-v2`, with a zero-dependency pure-Python TF-IDF concept fallback — no paid APIs).
+  - Union-based deduplication (`src/intervals.c`) ensuring overlapping matches across multiple sources are never double-counted.
+  - Excludes bibliography sections (while preserving trailing **Appendix** sections), common academic boilerplate phrases, and isolated stopwords from plagiarism scoring.
+  - Distinguishes **Cited** vs. **Uncited** matches via in-text citation proximity detection (`[8]`, `[6-10]`, `Author (2012)`, `Author et al.`).
 
-### 2. Hybrid Global Academic Paper Discovery & Incremental Indexing
-The **Repository** page provides two sections — **Indexed papers** and **Discover papers**:
-- **Multi-Provider Search** (`src/academic_search.c`):
-  - **OpenAlex** (primary multidisciplinary catalog, with full `abstract_inverted_index` reconstruction via dynamic array + `st_merge_sort`)
-  - **arXiv** (Atom XML search + direct open-access PDF retrieval)
-  - **Crossref** (DOI lookup and publication metadata with JATS tag stripping)
-  - **Unpaywall** (optional DOI open-access full-text resolver when contact email is configured)
-  - **Semantic Scholar** (optional Academic Graph search when API key is configured)
-- **Search & Filters**: Keyword, paper title, author, and DOI lookup; publication year range; open-access filter; provider filter; relevance/year sorting; pagination; persistent SQLite response caching (`search_cache` table).
-- **Clear Indexing Statuses**: `Metadata only`, `Full text available`, `Downloading`, `Extracting text`, `Indexed`, `Full text unavailable`, and `Import failed`.
-- **Incremental Indexing & Deduplication** (`src/fulltext_retriever.c`, `src/repository.c`): Deduplicates across DOI, OpenAlex ID, arXiv ID, and pure-C SHA-256 content checksum (with normalized title + year as secondary candidate matching). Newly imported papers insert only their own fingerprints into SQLite and the live inverted index without rebuilding the corpus index.
-
-### 3. Automatic Online-Assisted Similarity Detection
-The **New analysis** page supports two modes:
-- **Local analysis** (default): Preserves exact offline local-only similarity detection behavior.
-- **Online-assisted analysis** (`src/online_analysis.c`):
-  - Requires explicit user consent before sending any extracted keywords or phrases externally; **never transmits the full submitted document**.
-  - Runs asynchronously in a background `pthread` (`POST /api/analyze/online` -> HTTP `202 Accepted`), keeping the CivetWeb HTTP server completely non-blocking.
-  - Extracts bounded informative keywords and distinctive multiword passage phrases, searches integrated providers, deduplicates and ranks candidates, downloads a bounded number of legally accessible OA PDFs, extracts real text via `pdftotext`, incrementally indexes them, compares using the exact C17 DSA engine, and outputs a full **Coverage & Transparency** report.
-  - Supports 6 live progress stages, cooperative job cancellation (`POST /api/analyze/jobs/{id}/cancel`), bounded timeouts, disk quotas, and graceful fallback on network/provider failures.
+### 2. Consolidated Report & Analytics Dashboard
+Each report provides **Detailed report**, **References**, and **Analytics** views:
+- **Summary Metrics**: Overall deduplicated textual similarity %, exact vs. modified %, separate semantic relatedness % and passage count, total matched words / eligible words, matching sources, and reference retrieval coverage (`X / Y` full text).
+- **Passage Comparison Inspector**: Side-by-side submitted vs. reference excerpts, page numbers, exact/modified badge, cited/uncited attribution badge, source authors/year/DOI/link, and multi-source switcher.
+- **Analytics Dashboard**:
+  1. Similarity breakdown donut chart (exact / modified / unmatched)
+  2. Source contribution horizontal bar chart with overlap accounting
+  3. Page-wise similarity heatmap & positional segment heatmap
+  4. Exact vs. modified & cited vs. uncited match distribution
+  5. Reference retrieval coverage stacked chart
+  6. Semantic passage review summary & table
+  - Plus paragraph-level analysis, document content KPIs, and report history trends.
 
 ---
 
@@ -71,54 +66,62 @@ The **New analysis** page supports two modes:
 
 ---
 
-## Exact Build & Launch Commands
+## Simple Dependency Installation & Launch Instructions
 
-### Prerequisites
-- C17 compiler (`gcc` or bundled `.tools/zig/zig cc` auto-detected by `Makefile`) and GNU `make`
-- `pdftotext` (Poppler) for PDF extraction and `curl` for external open-access search/import
-- **No Python or Node.js required at runtime.** (Node.js is only needed if rebuilding frontend sources in `frontend/`.)
+### Ubuntu / Debian Linux
+1. **System packages** (Poppler for PDF extraction, `curl` for OA academic APIs, `make` & C17 compiler — or use bundled `.tools/zig/zig cc`):
+   ```bash
+   sudo apt update
+   sudo apt install -y build-essential poppler-utils curl python3 python3-venv
+   ```
+2. **Optional local dense semantic embeddings** (recommended — 100% local ONNX `BAAI/bge-small-en-v1.5`, zero paid APIs; automatically detected by ScholarTrace):
+   ```bash
+   python3 -m venv .semantic-venv
+   .semantic-venv/bin/pip install --upgrade pip
+   .semantic-venv/bin/pip install fastembed
+   ```
+   *(If `.semantic-venv` is not installed, ScholarTrace automatically falls back to its built-in zero-dependency pure-Python concept TF-IDF semantic review.)*
+3. **Build & launch**:
+   ```bash
+   make all
+   ./launch.sh              # Launches backend + standalone Chrome/Chromium window at http://127.0.0.1:8080
+   # or backend-only:
+   ./launch.sh --backend-only
+   ```
 
-### 1. Build the C17 Binary
+### Windows (MSYS2 / MinGW-w64 or WSL2)
+- **Recommended (WSL2 Ubuntu)**: Follow the Ubuntu instructions above and open `http://127.0.0.1:8080` in your Windows browser.
+- **Native Windows (MSYS2 MinGW-w64)**:
+  1. Install `mingw-w64-x86_64-gcc`, `make`, `mingw-w64-x86_64-poppler`, `curl`, and Python 3.10+.
+  2. Optionally create `.semantic-venv` (`python -m venv .semantic-venv && .semantic-venv\Scripts\pip install fastembed`).
+  3. Build (`make all`) and run (`scholartrace.exe serve --port 8080`).
+
+### Rebuild Frontend Assets (Only After Editing `frontend/`)
 ```bash
-make
-```
-Compiles all first-party C17 sources with `-std=c17 -O2 -Wall -Wextra -Wpedantic` into `./scholartrace`.
-
-### 2. Launch the Web Application (Port 8080)
-```bash
-./scholartrace serve --port 8080
-```
-Open **`http://127.0.0.1:8080`** in your browser. Both the compiled static UI (`web/`) and all `/api/*` endpoints run from this single C17 process.
-
-### 3. Rebuild Frontend Assets (Optional — Only After Editing `frontend/`)
-```bash
-npm --prefix frontend run build
-rm -rf web/* && cp -r frontend/dist/* web/
+npm --prefix frontend install
+npm --prefix frontend test
+npm --prefix frontend run build   # Outputs compiled static bundle directly into web/
 ```
 
-### 4. Standalone Terminal CLI Commands
+### Standalone Terminal CLI Commands
 ```bash
 # Repository statistics and indexed papers
 ./scholartrace stats
-./scholartrace list
-./scholartrace list --search "Attention"
+./scholartrace list --search "Sensor"
 
-# Discover academic papers across OpenAlex, arXiv, and Crossref
-./scholartrace discover "flashattention memory efficient" --open-access
+# Unified analysis (local + bibliography resolution + OA discovery + hybrid semantic)
+./scholartrace analyze paper.pdf --title "My Paper" --unified --json report.json
 
-# Local-only similarity analysis (offline-capable)
-./scholartrace analyze data/fixtures/synthetic_demo_submission.txt --title "Demo Submission"
+# Offline unified analysis (local repository + hybrid lexical/semantic, no external API calls)
+./scholartrace analyze paper.pdf --title "My Paper" --unified --offline --json report.json
 
-# Online-assisted similarity analysis (explicit --consent required)
-./scholartrace analyze submission.txt --title "Online Review" --online --consent --max-queries 4 --max-downloads 5 --timeout 60
+# Add a legally obtained PDF/DOCX/TXT reference paper
+./scholartrace add reference.pdf --title "Reference Paper" --authors "A. Author" --year 2024
 
-# Add a local PDF/DOCX/TXT reference paper or import directly from arXiv
-./scholartrace add paper.pdf --title "Reference Paper" --authors "A. Author" --year 2024
-./scholartrace import 1706.03762
-
-# Run automated C17 test suite (23 test groups) and synthetic benchmark
+# Run all automated test suites (27 C17 unit tests + 8 controlled hybrid regression tests + 7 frontend tests)
 make test
-make bench
+python3 tests/test_hybrid_regression.py
+npm --prefix frontend test
 ```
 
 ---

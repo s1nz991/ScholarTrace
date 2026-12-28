@@ -19,6 +19,22 @@ cJSON *st_create_and_save_report(
     const StSimilarityResult *analysis
 );
 
+/* Extended report builder supporting analysis_mode ("local" | "online_assisted" | "unified"),
+ * coverage metadata, reference retrieval coverage, and separate semantic review matches.
+ */
+cJSON *st_create_and_save_report_v3(
+    StRepository *repo,
+    const char *submission_title,
+    const char *submission_format,
+    const StTokenizedDoc *query_doc,
+    const StSimilarityResult *analysis,
+    const char *analysis_mode,
+    const cJSON *coverage_json,
+    const cJSON *references_coverage_json,
+    const cJSON *semantic_review_json,
+    const cJSON *semantic_matches_json
+);
+
 /* Extended report builder supporting analysis_mode ("local" | "online_assisted")
  * and optional coverage transparency metadata JSON (cloned into report).
  */

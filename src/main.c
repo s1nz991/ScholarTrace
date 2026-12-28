@@ -48,9 +48,9 @@ static void print_usage(const char *prog) {
             "Usage:\n"
             "  %s serve [--port 8080] [--db data/scholartrace.db] [--web web]\n"
             "  %s analyze <file|text> [--text] [--title T] [--db DB] [--k 5] [--w 4] [--min-len 8]\n"
-            "                          [--no-lcs] [--exclude-bib] [--exclude-quotes] [--include-insignificant]\n"
-            "                          [--online --consent [--max-queries 4] [--max-downloads 5] [--timeout 60]]\n"
-            "                          [--json out.json]\n"
+            "                          [--no-lcs] [--include-bib] [--exclude-quotes] [--include-insignificant]\n"
+            "                          [--unified | --offline] [--no-semantic] [--max-queries 6] [--max-downloads 8] [--max-ref-downloads 25] [--timeout 180]\n"
+            "                          [--online --consent] [--json out.json]\n"
             "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref|core|europe_pmc]\n"
             "                         [--open-access] [--per-page 10] [--db DB]\n"
             "  %s bulk-import --target <N> [--subjects s1,s2,...] [--providers p1,p2,...]\n"
@@ -325,13 +325,16 @@ int main(int argc, char **argv) {
             cfg.min_passage_length = atoi(find_opt(argc, argv, "--min-len", "8"));
             cfg.enable_lcs = !has_flag(argc, argv, "--no-lcs");
             cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
-            cfg.exclude_bibliography = has_flag(argc, argv, "--exclude-bib");
+            cfg.exclude_bibliography = !has_flag(argc, argv, "--include-bib");
             cfg.exclude_quotes = has_flag(argc, argv, "--exclude-quotes");
             cfg.exclude_insignificant_matches = !has_flag(argc, argv, "--include-insignificant");
             const char *sub_title = find_opt(argc, argv, "--title", is_text ? "CLI Text Submission" : input);
             const char *json_out = find_opt(argc, argv, "--json", NULL);
             bool online_mode = has_flag(argc, argv, "--online");
             bool online_consent = has_flag(argc, argv, "--consent");
+            bool unified_mode = has_flag(argc, argv, "--unified");
+            bool offline_mode = has_flag(argc, argv, "--offline");
+            bool enable_semantic = !has_flag(argc, argv, "--no-semantic");
 
             StParsedDoc parsed;
             int prc = is_text
@@ -340,6 +343,39 @@ int main(int argc, char **argv) {
             if (prc != 0) {
                 fprintf(stderr, "Submission parse error: %s\n", err);
                 exit_code = 1;
+            } else if (unified_mode || offline_mode) {
+                StOnlineAnalysisOptions opts;
+                memset(&opts, 0, sizeof(opts));
+                opts.unified_mode = true;
+                opts.consent_external_search = true;
+                opts.enable_online_discovery = !offline_mode;
+                opts.enable_reference_check = true;
+                opts.enable_semantic = enable_semantic;
+                opts.max_queries = atoi(find_opt(argc, argv, "--max-queries", "6"));
+                opts.max_downloads = atoi(find_opt(argc, argv, "--max-downloads", "8"));
+                opts.max_ref_downloads = atoi(find_opt(argc, argv, "--max-ref-downloads", "25"));
+                opts.timeout_sec = atoi(find_opt(argc, argv, "--timeout", "180"));
+                opts.provider_filter = find_opt(argc, argv, "--provider", "openalex");
+
+                cJSON *report = st_run_unified_analysis_sync(repo, &parsed, sub_title, &cfg, &opts, NULL, err, sizeof(err));
+                if (!report) {
+                    fprintf(stderr, "Unified analysis error: %s\n", err);
+                    exit_code = 1;
+                } else {
+                    st_print_terminal_report(stdout, report);
+                    if (json_out) {
+                        char *pretty = cJSON_Print(report);
+                        FILE *jf = fopen(json_out, "wb");
+                        if (jf && pretty) {
+                            fputs(pretty, jf);
+                            fclose(jf);
+                            printf("Saved JSON report to %s\n", json_out);
+                        }
+                        free(pretty);
+                    }
+                    cJSON_Delete(report);
+                }
+                st_parsed_doc_free(&parsed);
             } else if (online_mode) {
                 StOnlineAnalysisOptions opts;
                 memset(&opts, 0, sizeof(opts));

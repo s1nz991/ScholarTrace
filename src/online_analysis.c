@@ -5,7 +5,9 @@
 #include "st_analytics.h"
 #include "st_fulltext_retriever.h"
 #include "st_http_client.h"
+#include "st_hybrid_engine.h"
 #include "st_merge_sort.h"
+#include "st_reference_extractor.h"
 #include "st_report.h"
 #include "st_similarity.h"
 
@@ -58,7 +60,6 @@ static bool is_digit_only(const char *s) {
 static bool query_is_near_duplicate(char **existing, size_t count, const char *cand) {
     for (size_t i = 0; i < count; i++) {
         if (strcasecmp(existing[i], cand) == 0) return true;
-        /* Check word overlap: reject if >75% of words already appear in an earlier query */
         int cand_words = 0, overlap = 0;
         const char *p = cand;
         while (*p) {
@@ -91,16 +92,30 @@ int st_generate_search_queries(
     if (!qdoc || qdoc->token_count == 0) return 0;
 
     int limit = max_queries > 0 ? max_queries : 4;
-    if (limit > 8) limit = 8;
+    if (limit > 10) limit = 10;
 
     char **queries = (char **)calloc((size_t)limit, sizeof(char *));
     if (!queries) return -1;
     size_t qcnt = 0;
 
-    /* Extract top informative keywords using our C separate-chaining hash table + Merge Sort */
+    /* Only score eligible tokens (excludes bibliography so uncited queries target main prose) */
+    size_t elig_cap = qdoc->eligible_token_count > 0 ? qdoc->eligible_token_count : qdoc->token_count;
+    StToken *elig_toks = (StToken *)malloc(elig_cap * sizeof(StToken));
+    size_t elig_n = 0;
+    if (elig_toks) {
+        for (size_t i = 0; i < qdoc->token_count && elig_n < elig_cap; i++) {
+            if (qdoc->tokens[i].eligible) elig_toks[elig_n++] = qdoc->tokens[i];
+        }
+    }
+
     StWordFreqEntry *kws = NULL;
     size_t kw_cnt = 0;
-    st_count_word_frequencies(qdoc->tokens, qdoc->token_count, true, 4, 20, &kws, &kw_cnt, NULL);
+    if (elig_toks && elig_n > 0) {
+        st_count_word_frequencies(elig_toks, elig_n, true, 4, 24, &kws, &kw_cnt, NULL);
+    } else {
+        st_count_word_frequencies(qdoc->tokens, qdoc->token_count, true, 4, 24, &kws, &kw_cnt, NULL);
+    }
+    free(elig_toks);
 
     /* Query 1: Top distinctive academic keywords (up to 6 terms, <= 96 chars) */
     if (kw_cnt > 0 && qcnt < (size_t)limit) {
@@ -116,11 +131,7 @@ int st_generate_search_queries(
         if (buf[0]) queries[qcnt++] = st_strdup(buf);
     }
 
-    /* Queries 2..limit: Distinctive passage-based multiword phrases across positional bands.
-     * Slide a 10-token window across eligible tokens, score each passage window by informative
-     * non-stopword density + longer technical word specificity, sort via st_merge_sort,
-     * and pick non-overlapping high-specificity phrases from distinct parts of the document.
-     */
+    /* Queries 2..limit: Distinctive passage-based multiword phrases across positional bands */
     size_t n = qdoc->token_count;
     size_t win = 10;
     if (n < win) win = n;
@@ -147,18 +158,15 @@ int st_generate_search_queries(
                 bool is_sw = st_is_stop_word(w);
                 if (!is_sw && wl >= 4) {
                     info_words++;
-                    /* Favor longer domain-specific terms (higher IDF); mild boost for repeated topic terms */
                     double term_w = (wl >= 9) ? 4.0 : (wl >= 7 ? 2.6 : (wl >= 5 ? 1.4 : 0.6));
                     for (size_t k = 0; k < kw_cnt; k++) {
                         if (strcmp(kws[k].word, w) == 0) {
-                            /* Moderate frequency (2..4) signals core technical term without rewarding generic filler */
                             if (kws[k].count >= 2 && kws[k].count <= 4) term_w += 1.2;
                             break;
                         }
                     }
                     score += term_w;
                 }
-                /* Keep distinctive phrase concise (up to 5 content words) for OpenAlex fulltext.search recall */
                 if (!is_sw && wl >= 3) {
                     if (strlen(phrase) + wl + 2 < sizeof(phrase) - 1 && total_words < 5) {
                         if (total_words > 0) strcat(phrase, " ");
@@ -205,7 +213,6 @@ int st_generate_search_queries(
             picked_starts[picked_cnt++] = cands[i].start_tok;
         }
 
-        /* If we still have room and skipped some due to spacing, relax spacing */
         for (size_t i = 0; i < cand_cnt && qcnt < (size_t)limit; i++) {
             if (query_is_near_duplicate(queries, qcnt, cands[i].phrase)) continue;
             queries[qcnt++] = st_strdup(cands[i].phrase);
@@ -258,7 +265,6 @@ static double score_candidate_against_doc(
         if (cand->title && str_contains_icase(cand->title, w)) score += 3.5 * weight;
         if (cand->abstract_text && str_contains_icase(cand->abstract_text, w)) score += 1.2 * weight;
     }
-    /* Bonus for matching multiple terms from any distinctive passage query */
     for (size_t q = 0; q < query_cnt; q++) {
         const char *p = queries[q];
         int hits = 0;
@@ -280,7 +286,7 @@ static double score_candidate_against_doc(
         if (hits >= 3) score += (double)hits * 4.0;
     }
 
-    if (cand->full_text_available || cand->arxiv_id || cand->pdf_url) score += 2.5;
+    if (cand->full_text_available || cand->arxiv_id || cand->pdf_url || cand->fulltext_xml_url) score += 2.5;
     score += cand->relevance_score * 0.05;
     return score;
 }
@@ -296,7 +302,7 @@ static int cmp_ranked_cand(const void *a, const void *b, void *ctx) {
 }
 
 /* ============================================================================
- * 3. Progress & Coverage Tracking Struct + Core Pipeline Executor
+ * 3. Progress & Coverage Tracking Struct + Reference Resolution Helpers
  * ============================================================================ */
 
 typedef struct {
@@ -312,6 +318,9 @@ typedef struct {
     size_t papers_already_indexed;
     size_t papers_compared;
     size_t papers_inaccessible_or_failed;
+    size_t references_total;
+    size_t references_accessible;
+    size_t references_paywalled;
 } StCoverageTracker;
 
 static void cov_add_provider(StCoverageTracker *c, const char *p) {
@@ -333,10 +342,11 @@ static void cov_add_warning(StCoverageTracker *c, const char *w) {
 static cJSON *build_coverage_json(
     const StCoverageTracker *cov,
     char *const *queries,
-    size_t query_cnt
+    size_t query_cnt,
+    const char *mode
 ) {
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "analysis_mode", "online_assisted");
+    cJSON_AddStringToObject(o, "analysis_mode", mode ? mode : "unified");
 
     cJSON *provs = cJSON_AddArrayToObject(o, "providers_searched");
     for (size_t i = 0; i < cov->providers_count; i++) {
@@ -356,6 +366,9 @@ static cJSON *build_coverage_json(
     cJSON_AddNumberToObject(o, "papers_indexed", (double)(cov->papers_newly_indexed + cov->papers_already_indexed));
     cJSON_AddNumberToObject(o, "papers_compared", (double)cov->papers_compared);
     cJSON_AddNumberToObject(o, "papers_inaccessible_or_failed", (double)cov->papers_inaccessible_or_failed);
+    cJSON_AddNumberToObject(o, "references_total", (double)cov->references_total);
+    cJSON_AddNumberToObject(o, "references_accessible", (double)cov->references_accessible);
+    cJSON_AddNumberToObject(o, "references_paywalled", (double)cov->references_paywalled);
     cJSON_AddBoolToObject(o, "provider_search_incomplete", cov->provider_incomplete);
 
     cJSON *warr = cJSON_AddArrayToObject(o, "provider_warnings");
@@ -365,10 +378,10 @@ static cJSON *build_coverage_json(
 
     cJSON_AddStringToObject(
         o, "transparency_note",
-        "Similarity results apply strictly to the full-text documents actually compared in the local "
-        "repository plus newly indexed open-access papers. A paper appearing in an external catalog does "
-        "not mean its full text was retrieved or analyzed. ScholarTrace does not claim exhaustive "
-        "internet-wide coverage or guaranteed plagiarism detection."
+        "Similarity results apply strictly to full-text documents actually compared in the local "
+        "repository plus newly retrieved open-access sources. Finding metadata or an abstract does "
+        "not count as full-text retrieval. Paywalled or unavailable references can be uploaded as "
+        "legally obtained PDFs through the Repository."
     );
     return o;
 }
@@ -383,6 +396,656 @@ typedef void (*StProgressCb)(
     char *const *queries,
     size_t query_cnt
 );
+
+static void add_priority_doc(char ***list, size_t *cnt, size_t *cap, const char *doc_id) {
+    if (!doc_id || !*doc_id) return;
+    for (size_t i = 0; i < *cnt; i++) {
+        if (strcmp((*list)[i], doc_id) == 0) return;
+    }
+    if (*cnt == *cap) {
+        size_t nc = (*cap == 0) ? 32 : (*cap * 2);
+        char **g = (char **)realloc(*list, nc * sizeof(char *));
+        if (!g) return;
+        *list = g;
+        *cap = nc;
+    }
+    (*list)[(*cnt)++] = st_strdup(doc_id);
+}
+
+static void merge_oa_fields(StDiscoveredPaper *dst, const StDiscoveredPaper *src) {
+    if (!dst || !src) return;
+    if (!dst->doi && src->doi) dst->doi = st_strdup(src->doi);
+    if (!dst->openalex_id && src->openalex_id) dst->openalex_id = st_strdup(src->openalex_id);
+    if (!dst->arxiv_id && src->arxiv_id) dst->arxiv_id = st_strdup(src->arxiv_id);
+    if (!dst->pmcid && src->pmcid) dst->pmcid = st_strdup(src->pmcid);
+    if (!dst->core_id && src->core_id) dst->core_id = st_strdup(src->core_id);
+    if (!dst->fulltext_xml_url && src->fulltext_xml_url) dst->fulltext_xml_url = st_strdup(src->fulltext_xml_url);
+    if (!dst->inline_full_text && src->inline_full_text) dst->inline_full_text = st_strdup(src->inline_full_text);
+    if (!dst->landing_url && src->landing_url) dst->landing_url = st_strdup(src->landing_url);
+    if (!dst->license_info && src->license_info) dst->license_info = st_strdup(src->license_info);
+    if (src->open_access) dst->open_access = true;
+    if (src->pdf_url) {
+        if (!dst->pdf_url) {
+            dst->pdf_url = st_strdup(src->pdf_url);
+        } else if (strcmp(dst->pdf_url, src->pdf_url) != 0 && dst->alt_pdf_count < 8) {
+            dst->alt_pdf_urls[dst->alt_pdf_count++] = st_strdup(src->pdf_url);
+        }
+    }
+    for (size_t i = 0; i < src->alt_pdf_count && i < 8; i++) {
+        if (src->alt_pdf_urls[i] && dst->alt_pdf_count < 8) {
+            dst->alt_pdf_urls[dst->alt_pdf_count++] = st_strdup(src->alt_pdf_urls[i]);
+        }
+    }
+    for (size_t i = 0; i < src->oa_landing_count && i < 4; i++) {
+        if (src->oa_landing_urls[i] && dst->oa_landing_count < 4) {
+            dst->oa_landing_urls[dst->oa_landing_count++] = st_strdup(src->oa_landing_urls[i]);
+        }
+    }
+    if (dst->pdf_url || dst->fulltext_xml_url || dst->arxiv_id || dst->pmcid || dst->oa_landing_count > 0 || dst->inline_full_text) {
+        dst->full_text_available = true;
+    }
+}
+
+static bool copy_discovered_paper(StDiscoveredPaper *dst, const StDiscoveredPaper *src) {
+    memset(dst, 0, sizeof(*dst));
+    dst->title = st_strdup(src->title);
+    dst->authors_csv = st_strdup(src->authors_csv);
+    if (src->authors_array) dst->authors_array = cJSON_Duplicate(src->authors_array, true);
+    dst->has_year = src->has_year;
+    dst->year = src->year;
+    dst->abstract_text = st_strdup(src->abstract_text);
+    dst->doi = st_strdup(src->doi);
+    dst->openalex_id = st_strdup(src->openalex_id);
+    dst->arxiv_id = st_strdup(src->arxiv_id);
+    dst->semantic_scholar_id = st_strdup(src->semantic_scholar_id);
+    dst->pmcid = st_strdup(src->pmcid);
+    dst->core_id = st_strdup(src->core_id);
+    dst->subject = st_strdup(src->subject);
+    dst->venue = st_strdup(src->venue);
+    dst->provider = st_strdup(src->provider);
+    dst->open_access = src->open_access;
+    dst->oa_status = st_strdup(src->oa_status);
+    dst->license_info = st_strdup(src->license_info);
+    dst->landing_url = st_strdup(src->landing_url);
+    dst->pdf_url = st_strdup(src->pdf_url);
+    for (size_t i = 0; i < src->alt_pdf_count && i < 8; i++) {
+        if (src->alt_pdf_urls[i]) dst->alt_pdf_urls[dst->alt_pdf_count++] = st_strdup(src->alt_pdf_urls[i]);
+    }
+    for (size_t i = 0; i < src->oa_landing_count && i < 4; i++) {
+        if (src->oa_landing_urls[i]) dst->oa_landing_urls[dst->oa_landing_count++] = st_strdup(src->oa_landing_urls[i]);
+    }
+    dst->fulltext_xml_url = st_strdup(src->fulltext_xml_url);
+    dst->inline_full_text = st_strdup(src->inline_full_text);
+    dst->full_text_available = src->full_text_available;
+    dst->indexing_status = st_strdup(src->indexing_status);
+    dst->local_paper_id = st_strdup(src->local_paper_id);
+    dst->relevance_score = src->relevance_score;
+    return true;
+}
+
+static bool has_direct_fulltext_signal(const StDiscoveredPaper *p) {
+    return p && (p->pdf_url || p->alt_pdf_count > 0 || p->fulltext_xml_url ||
+                 p->arxiv_id || p->pmcid || p->inline_full_text);
+}
+
+typedef struct {
+    bool is_local;
+    char local_paper_id[64];
+    char local_title[512];
+    char *local_authors_json;
+    int local_has_year;
+    int local_year;
+    char local_doi[192];
+    char local_url[512];
+    char local_provider[64];
+
+    bool resolved;
+    double best_conf;
+    StDiscoveredPaper best;
+
+    char status[40];
+    char status_reason[256];
+} StRefWork;
+
+/* Resolve & retrieve submitted document's bibliography entries across local repo + academic APIs
+ * using a fast 3-pass strategy:
+ *   Pass 1: Resolve ALL references quickly (local repo + OpenAlex + Crossref fallback)
+ *   Pass 2: Download & index all references that already expose legal OA full text (PDF/XML/arXiv/PMC/repo)
+ *   Pass 3: Rescue remaining closed/unresolved references via Europe PMC OA & arXiv preprints if time allows
+ */
+static cJSON *resolve_and_retrieve_references(
+    StRepository *repo,
+    const StTokenizedDoc *qdoc,
+    bool allow_online,
+    int max_ref_downloads,
+    long long deadline_ms,
+    const volatile int *cancel_flag,
+    StCoverageTracker *cov,
+    StProgressCb progress_cb,
+    void *progress_ctx,
+    char ***priority_docs,
+    size_t *priority_cnt,
+    size_t *priority_cap
+) {
+    StExtractedRef *refs = NULL;
+    size_t ref_cnt = 0;
+    st_extract_references(qdoc->full_text, qdoc->full_text_len, &refs, &ref_cnt);
+
+    cJSON *rcov = cJSON_CreateObject();
+    cJSON *rarr = cJSON_CreateArray();
+    size_t cap_refs = ref_cnt > 60 ? 60 : ref_cnt;
+
+    cov->references_total = cap_refs;
+
+    size_t indexed_local = 0;
+    size_t retrieved_ft = 0;
+    size_t meta_paywalled = 0;
+    size_t failed_cnt = 0;
+    size_t unresolved_cnt = 0;
+    int ref_dl_used = 0;
+
+    if (cap_refs == 0) {
+        st_extracted_refs_free(refs, ref_cnt);
+        cJSON_AddNumberToObject(rcov, "total_references", 0);
+        cJSON_AddNumberToObject(rcov, "indexed_local_count", 0);
+        cJSON_AddNumberToObject(rcov, "retrieved_full_text_count", 0);
+        cJSON_AddNumberToObject(rcov, "accessible_total_count", 0);
+        cJSON_AddNumberToObject(rcov, "metadata_only_paywalled_count", 0);
+        cJSON_AddNumberToObject(rcov, "retrieval_failed_count", 0);
+        cJSON_AddNumberToObject(rcov, "unresolved_count", 0);
+        cJSON_AddNumberToObject(rcov, "coverage_percent", 0.0);
+        cJSON_AddBoolToObject(rcov, "incomplete_coverage", false);
+        cJSON_AddItemToObject(rcov, "references", rarr);
+        return rcov;
+    }
+
+    StRefWork *work = (StRefWork *)calloc(cap_refs, sizeof(StRefWork));
+    if (!work) {
+        st_extracted_refs_free(refs, ref_cnt);
+        cJSON_AddItemToObject(rcov, "references", rarr);
+        return rcov;
+    }
+
+    if (progress_cb) {
+        char det[180];
+        snprintf(det, sizeof(det), "Extracted %zu bibliography references; resolving across local repository and academic catalogs.", cap_refs);
+        progress_cb(progress_ctx, "extracting_references", "Resolving cited references",
+                    det, 16, cov, NULL, 0);
+    }
+
+    /* ------------------------------------------------------------------
+     * PASS 1: Fast local-repo check + OpenAlex (and Crossref fallback)
+     * across ALL references before slow PDF downloads.
+     * ------------------------------------------------------------------ */
+    for (size_t i = 0; i < cap_refs; i++) {
+        if (cancel_flag && *cancel_flag) break;
+        const StExtractedRef *ref = &refs[i];
+        StRefWork *w = &work[i];
+
+        st_repo_lock(repo);
+        const StPaperRecord *local_rec = NULL;
+        if (ref->doi) local_rec = st_repo_find_by_doi(repo, ref->doi);
+        if (!local_rec && ref->arxiv_id) local_rec = st_repo_find_by_arxiv_id(repo, ref->arxiv_id);
+        if (!local_rec && ref->title && strlen(ref->title) >= 12) {
+            local_rec = st_repo_find_by_title_year(repo, ref->title, ref->has_year, ref->year);
+            if (!local_rec) local_rec = st_repo_find_by_title_year(repo, ref->title, 0, 0);
+        }
+        if (local_rec && local_rec->indexed) {
+            w->is_local = true;
+            snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", local_rec->id);
+            if (local_rec->title) snprintf(w->local_title, sizeof(w->local_title), "%s", local_rec->title);
+            w->local_authors_json = local_rec->authors_json ? st_strdup(local_rec->authors_json) : NULL;
+            w->local_has_year = local_rec->has_year;
+            w->local_year = local_rec->year;
+            if (local_rec->doi) snprintf(w->local_doi, sizeof(w->local_doi), "%s", local_rec->doi);
+            if (local_rec->source_url) snprintf(w->local_url, sizeof(w->local_url), "%s", local_rec->source_url);
+            snprintf(w->local_provider, sizeof(w->local_provider), "%s", local_rec->provider ? local_rec->provider : "local");
+            snprintf(w->status, sizeof(w->status), "indexed_local");
+            snprintf(w->status_reason, sizeof(w->status_reason), "Full text already indexed in local repository.");
+            indexed_local++;
+            cov->references_accessible++;
+            cov->papers_already_indexed++;
+            add_priority_doc(priority_docs, priority_cnt, priority_cap, local_rec->id);
+            st_repo_unlock(repo);
+            continue;
+        }
+        st_repo_unlock(repo);
+
+        if (!allow_online) {
+            snprintf(w->status, sizeof(w->status), "unresolved");
+            snprintf(w->status_reason, sizeof(w->status_reason), "Offline mode: reference not found in local repository.");
+            continue;
+        }
+        if ((deadline_ms - now_mono_ms()) <= 18000LL) {
+            cov->provider_incomplete = true;
+            cov_add_warning(cov, "Reference resolution time budget reached; remaining references marked unresolved.");
+            snprintf(w->status, sizeof(w->status), "unresolved");
+            snprintf(w->status_reason, sizeof(w->status_reason), "Time budget reached before resolving this reference.");
+            continue;
+        }
+
+        if (progress_cb) {
+            int pct = 18 + (int)(((i + 1) * 18) / cap_refs);
+            char det[220];
+            snprintf(det, sizeof(det), "Resolving reference [%d] (%zu/%zu): %.100s",
+                     ref->ref_number, i + 1, cap_refs, (ref->title && ref->title[0]) ? ref->title : "Citation");
+            progress_cb(progress_ctx, "extracting_references", "Resolving cited references",
+                        det, pct, cov, NULL, 0);
+        }
+
+        /* 1A. Direct DOI lookup on OpenAlex */
+        if (ref->doi && ref->doi[0]) {
+            StSearchRequest req;
+            memset(&req, 0, sizeof(req));
+            req.query = ref->doi;
+            req.field = "doi";
+            req.provider = "openalex";
+            req.page = 1;
+            req.per_page = 1;
+            req.timeout_sec = 6;
+            StSearchResponse sr;
+            if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
+                cov_add_provider(cov, "openalex");
+                if (sr.count > 0) {
+                    copy_discovered_paper(&w->best, &sr.papers[0]);
+                    w->resolved = true;
+                    w->best_conf = 1.0;
+                }
+                st_search_response_free(&sr);
+            }
+        }
+
+        /* 1B. Direct arXiv ID lookup */
+        if (!w->resolved && ref->arxiv_id && ref->arxiv_id[0]) {
+            StSearchRequest req;
+            memset(&req, 0, sizeof(req));
+            req.query = ref->arxiv_id;
+            req.field = "all";
+            req.provider = "arxiv";
+            req.page = 1;
+            req.per_page = 1;
+            req.timeout_sec = 6;
+            StSearchResponse sr;
+            if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
+                cov_add_provider(cov, "arxiv");
+                if (sr.count > 0) {
+                    copy_discovered_paper(&w->best, &sr.papers[0]);
+                    w->resolved = true;
+                    w->best_conf = 1.0;
+                }
+                st_search_response_free(&sr);
+            }
+        }
+
+        /* 1C. OpenAlex title search (top 5 works, verifying title/author/year and merging duplicate OA records) */
+        if (!w->resolved && ref->title && strlen(ref->title) >= 10) {
+            StSearchRequest req;
+            memset(&req, 0, sizeof(req));
+            req.query = ref->title;
+            req.field = "all";
+            req.provider = "openalex";
+            req.page = 1;
+            req.per_page = 5;
+            req.timeout_sec = 6;
+            StSearchResponse sr;
+            if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
+                cov_add_provider(cov, "openalex");
+                for (size_t c = 0; c < sr.count; c++) {
+                    double conf = st_reference_match_confidence(
+                        ref, sr.papers[c].title, sr.papers[c].authors_csv,
+                        sr.papers[c].has_year, sr.papers[c].year
+                    );
+                    if (conf < 0.62) continue;
+                    if (!w->resolved) {
+                        copy_discovered_paper(&w->best, &sr.papers[c]);
+                        w->resolved = true;
+                        w->best_conf = conf;
+                    } else if (conf >= w->best_conf - 0.08) {
+                        if (has_direct_fulltext_signal(&sr.papers[c]) && !has_direct_fulltext_signal(&w->best)) {
+                            StDiscoveredPaper prev = w->best;
+                            copy_discovered_paper(&w->best, &sr.papers[c]);
+                            merge_oa_fields(&w->best, &prev);
+                            st_discovered_paper_free(&prev);
+                            if (conf > w->best_conf) w->best_conf = conf;
+                        } else {
+                            merge_oa_fields(&w->best, &sr.papers[c]);
+                        }
+                    }
+                }
+                st_search_response_free(&sr);
+            }
+        }
+
+        /* 1D. Quick Crossref fallback only if OpenAlex missed the record */
+        if (!w->resolved && ref->title && strlen(ref->title) >= 12 &&
+            !(cancel_flag && *cancel_flag) && (deadline_ms - now_mono_ms()) > 22000LL) {
+            StSearchRequest creq;
+            memset(&creq, 0, sizeof(creq));
+            creq.query = ref->title;
+            creq.field = "title";
+            creq.provider = "crossref";
+            creq.page = 1;
+            creq.per_page = 3;
+            creq.timeout_sec = 5;
+            StSearchResponse csr;
+            if (st_academic_search(repo, &creq, cancel_flag, &csr) == 0) {
+                cov_add_provider(cov, "crossref");
+                for (size_t c = 0; c < csr.count; c++) {
+                    double conf = st_reference_match_confidence(
+                        ref, csr.papers[c].title, csr.papers[c].authors_csv,
+                        csr.papers[c].has_year, csr.papers[c].year
+                    );
+                    if (conf >= 0.68) {
+                        copy_discovered_paper(&w->best, &csr.papers[c]);
+                        w->resolved = true;
+                        w->best_conf = conf;
+                        break;
+                    }
+                }
+                st_search_response_free(&csr);
+            }
+        }
+
+        /* Check if resolved DOI/arXiv/title actually already exists in local repo */
+        if (w->resolved) {
+            st_repo_lock(repo);
+            const StPaperRecord *lrec = NULL;
+            if (w->best.doi) lrec = st_repo_find_by_doi(repo, w->best.doi);
+            if (!lrec && w->best.arxiv_id) lrec = st_repo_find_by_arxiv_id(repo, w->best.arxiv_id);
+            if (!lrec && w->best.title) lrec = st_repo_find_by_title_year(repo, w->best.title, w->best.has_year, w->best.year);
+            if (lrec && lrec->indexed) {
+                w->is_local = true;
+                snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", lrec->id);
+                snprintf(w->status, sizeof(w->status), "indexed_local");
+                snprintf(w->status_reason, sizeof(w->status_reason), "Matched already-indexed paper in local repository.");
+                indexed_local++;
+                cov->references_accessible++;
+                cov->papers_already_indexed++;
+                add_priority_doc(priority_docs, priority_cnt, priority_cap, lrec->id);
+            }
+            st_repo_unlock(repo);
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * PASS 2: Immediately retrieve legal OA full text for ALL resolved
+     * references that already expose OA PDF / JATS XML / arXiv / PMCID / OA repo.
+     * ------------------------------------------------------------------ */
+    for (size_t i = 0; i < cap_refs; i++) {
+        if (cancel_flag && *cancel_flag) break;
+        StRefWork *w = &work[i];
+        if (w->is_local || !w->resolved) continue;
+        bool has_oa = has_direct_fulltext_signal(&w->best) || w->best.oa_landing_count > 0 || w->best.open_access;
+        if (!has_oa) continue;
+        if (ref_dl_used >= max_ref_downloads || (deadline_ms - now_mono_ms()) <= 10000LL) continue;
+
+        if (progress_cb) {
+            int pct = 36 + (int)(((i + 1) * 10) / cap_refs);
+            char det[220];
+            snprintf(det, sizeof(det), "Retrieving open-access full text for reference [%d]: %.100s",
+                     refs[i].ref_number, w->best.title ? w->best.title : "Reference");
+            progress_cb(progress_ctx, "extracting_references", "Retrieving reference full text",
+                        det, pct, cov, NULL, 0);
+        }
+
+        StRetrieveOutcome out;
+        int dl_t = 10;
+        long long rsec = (deadline_ms - now_mono_ms()) / 1000LL;
+        if (rsec < dl_t) dl_t = (int)(rsec > 4 ? rsec : 4);
+        int rrc = st_retrieve_and_index_paper_ex(repo, &w->best, NULL, 0, true, 150, dl_t, cancel_flag, &out);
+        if (rrc == 0 && out.success) {
+            snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", out.paper_id);
+            add_priority_doc(priority_docs, priority_cnt, priority_cap, out.paper_id);
+            cov->references_accessible++;
+            cov->papers_retrieved++;
+            if (out.was_already_indexed) {
+                indexed_local++;
+                cov->papers_already_indexed++;
+                snprintf(w->status, sizeof(w->status), "indexed_local");
+                snprintf(w->status_reason, sizeof(w->status_reason), "Matched already-indexed paper in local repository.");
+            } else {
+                retrieved_ft++;
+                ref_dl_used++;
+                cov->papers_newly_indexed++;
+                snprintf(w->status, sizeof(w->status), "retrieved_full_text");
+                snprintf(w->status_reason, sizeof(w->status_reason), "Open-access full text retrieved and indexed.");
+            }
+        } else {
+            failed_cnt++;
+            cov->papers_inaccessible_or_failed++;
+            snprintf(w->status, sizeof(w->status), "retrieval_failed");
+            snprintf(w->status_reason, sizeof(w->status_reason), "%s",
+                     out.message[0] ? out.message : "Open-access link returned non-extractable or restricted content.");
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * PASS 3: Legal OA rescue (Europe PMC OA + arXiv preprints) for remaining
+     * resolved-without-OA or unresolved modern papers while time permits.
+     * ------------------------------------------------------------------ */
+    if (allow_online) {
+        for (size_t i = 0; i < cap_refs; i++) {
+            if (cancel_flag && *cancel_flag) break;
+            if (ref_dl_used >= max_ref_downloads || (deadline_ms - now_mono_ms()) <= 14000LL) break;
+            const StExtractedRef *ref = &refs[i];
+            StRefWork *w = &work[i];
+            if (w->is_local || w->status[0] != '\0') continue;
+            if (!ref->title || strlen(ref->title) < 14) continue;
+            if (ref->has_year && ref->year < 1994) continue;
+
+            bool found_oa = false;
+            /* 3A. Fast Europe PMC OA title search */
+            {
+                StSearchRequest ereq;
+                memset(&ereq, 0, sizeof(ereq));
+                ereq.query = ref->title;
+                ereq.field = "title";
+                ereq.provider = "europe_pmc";
+                ereq.open_access_only = true;
+                ereq.page = 1;
+                ereq.per_page = 3;
+                ereq.timeout_sec = 5;
+                StSearchResponse esr;
+                if (st_academic_search(repo, &ereq, cancel_flag, &esr) == 0) {
+                    cov_add_provider(cov, "europe_pmc");
+                    for (size_t c = 0; c < esr.count; c++) {
+                        double conf = st_reference_match_confidence(
+                            ref, esr.papers[c].title, esr.papers[c].authors_csv,
+                            esr.papers[c].has_year, esr.papers[c].year
+                        );
+                        if (conf >= 0.74) {
+                            if (!w->resolved) {
+                                copy_discovered_paper(&w->best, &esr.papers[c]);
+                                w->resolved = true;
+                                w->best_conf = conf;
+                            } else {
+                                merge_oa_fields(&w->best, &esr.papers[c]);
+                            }
+                            found_oa = has_direct_fulltext_signal(&w->best);
+                            break;
+                        }
+                    }
+                    st_search_response_free(&esr);
+                }
+            }
+
+            /* 3B. arXiv preprint title search if still no OA full text */
+            if (!found_oa && !(cancel_flag && *cancel_flag) && (deadline_ms - now_mono_ms()) > 14000LL) {
+                StSearchRequest areq;
+                memset(&areq, 0, sizeof(areq));
+                areq.query = ref->title;
+                areq.field = "title";
+                areq.provider = "arxiv";
+                areq.page = 1;
+                areq.per_page = 3;
+                areq.timeout_sec = 5;
+                StSearchResponse asr;
+                if (st_academic_search(repo, &areq, cancel_flag, &asr) == 0) {
+                    cov_add_provider(cov, "arxiv");
+                    for (size_t c = 0; c < asr.count; c++) {
+                        double conf = st_reference_match_confidence(
+                            ref, asr.papers[c].title, asr.papers[c].authors_csv,
+                            asr.papers[c].has_year, asr.papers[c].year
+                        );
+                        if (conf >= 0.74) {
+                            if (!w->resolved) {
+                                copy_discovered_paper(&w->best, &asr.papers[c]);
+                                w->resolved = true;
+                                w->best_conf = conf;
+                            } else {
+                                merge_oa_fields(&w->best, &asr.papers[c]);
+                            }
+                            found_oa = has_direct_fulltext_signal(&w->best);
+                            break;
+                        }
+                    }
+                    st_search_response_free(&asr);
+                }
+            }
+
+            if (found_oa && w->resolved) {
+                StRetrieveOutcome out;
+                int dl_t = 10;
+                int rrc = st_retrieve_and_index_paper_ex(repo, &w->best, NULL, 0, true, 150, dl_t, cancel_flag, &out);
+                if (rrc == 0 && out.success) {
+                    snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", out.paper_id);
+                    add_priority_doc(priority_docs, priority_cnt, priority_cap, out.paper_id);
+                    cov->references_accessible++;
+                    cov->papers_retrieved++;
+                    if (out.was_already_indexed) {
+                        indexed_local++;
+                        cov->papers_already_indexed++;
+                        snprintf(w->status, sizeof(w->status), "indexed_local");
+                        snprintf(w->status_reason, sizeof(w->status_reason), "Matched already-indexed paper in local repository.");
+                    } else {
+                        retrieved_ft++;
+                        ref_dl_used++;
+                        cov->papers_newly_indexed++;
+                        snprintf(w->status, sizeof(w->status), "retrieved_full_text");
+                        snprintf(w->status_reason, sizeof(w->status_reason), "Open-access preprint/PMC full text retrieved and indexed.");
+                    }
+                } else {
+                    failed_cnt++;
+                    cov->papers_inaccessible_or_failed++;
+                    snprintf(w->status, sizeof(w->status), "retrieval_failed");
+                    snprintf(w->status_reason, sizeof(w->status_reason), "%s",
+                             out.message[0] ? out.message : "Open-access full text could not be extracted.");
+                }
+            }
+        }
+    }
+
+    /* ------------------------------------------------------------------
+     * Finalize JSON array for all references in original bibliography order
+     * ------------------------------------------------------------------ */
+    for (size_t i = 0; i < cap_refs; i++) {
+        const StExtractedRef *ref = &refs[i];
+        StRefWork *w = &work[i];
+
+        if (w->status[0] == '\0') {
+            if (w->resolved) {
+                meta_paywalled++;
+                cov->references_paywalled++;
+                cov->papers_inaccessible_or_failed++;
+                snprintf(w->status, sizeof(w->status), "metadata_only_paywalled");
+                snprintf(w->status_reason, sizeof(w->status_reason),
+                         "Metadata/DOI resolved; full text is paywalled or restricted. Upload a legally obtained PDF through the Repository.");
+            } else {
+                unresolved_cnt++;
+                snprintf(w->status, sizeof(w->status), "unresolved");
+                snprintf(w->status_reason, sizeof(w->status_reason),
+                         "No verified match found in local repository, OpenAlex, Crossref, arXiv, or Europe PMC.");
+            }
+        } else if (strcmp(w->status, "unresolved") == 0) {
+            unresolved_cnt++;
+        }
+
+        cJSON *ro = cJSON_CreateObject();
+        cJSON_AddNumberToObject(ro, "ref_number", ref->ref_number);
+        cJSON_AddStringToObject(ro, "raw_citation", ref->raw_text ? ref->raw_text : "");
+        cJSON_AddStringToObject(ro, "extracted_title", (ref->title && ref->title[0]) ? ref->title : "");
+        if (ref->authors) cJSON_AddStringToObject(ro, "extracted_authors", ref->authors);
+        else cJSON_AddNullToObject(ro, "extracted_authors");
+        if (ref->has_year) cJSON_AddNumberToObject(ro, "extracted_year", ref->year);
+        else cJSON_AddNullToObject(ro, "extracted_year");
+        if (ref->doi) cJSON_AddStringToObject(ro, "extracted_doi", ref->doi);
+        else cJSON_AddNullToObject(ro, "extracted_doi");
+
+        cJSON_AddStringToObject(ro, "status", w->status);
+        cJSON_AddStringToObject(ro, "status_reason", w->status_reason);
+        if (w->local_paper_id[0]) cJSON_AddStringToObject(ro, "local_paper_id", w->local_paper_id);
+        else cJSON_AddNullToObject(ro, "local_paper_id");
+
+        if (w->is_local && !w->resolved) {
+            cJSON_AddStringToObject(ro, "resolved_title", w->local_title);
+            cJSON *auths = w->local_authors_json ? cJSON_Parse(w->local_authors_json) : cJSON_CreateArray();
+            cJSON_AddItemToObject(ro, "resolved_authors", auths ? auths : cJSON_CreateArray());
+            if (w->local_has_year) cJSON_AddNumberToObject(ro, "resolved_year", w->local_year);
+            else cJSON_AddNullToObject(ro, "resolved_year");
+            if (w->local_doi[0]) cJSON_AddStringToObject(ro, "resolved_doi", w->local_doi);
+            else cJSON_AddNullToObject(ro, "resolved_doi");
+            if (w->local_url[0]) cJSON_AddStringToObject(ro, "resolved_url", w->local_url);
+            else cJSON_AddNullToObject(ro, "resolved_url");
+            cJSON_AddStringToObject(ro, "provider", w->local_provider);
+        } else if (w->resolved) {
+            cJSON_AddStringToObject(ro, "resolved_title", w->best.title ? w->best.title : "");
+            if (w->best.authors_array) {
+                cJSON_AddItemToObject(ro, "resolved_authors", cJSON_Duplicate(w->best.authors_array, true));
+            } else {
+                cJSON *a = cJSON_CreateArray();
+                if (w->best.authors_csv) cJSON_AddItemToArray(a, cJSON_CreateString(w->best.authors_csv));
+                cJSON_AddItemToObject(ro, "resolved_authors", a);
+            }
+            if (w->best.has_year) cJSON_AddNumberToObject(ro, "resolved_year", w->best.year);
+            else if (ref->has_year) cJSON_AddNumberToObject(ro, "resolved_year", ref->year);
+            else cJSON_AddNullToObject(ro, "resolved_year");
+            if (w->best.doi) cJSON_AddStringToObject(ro, "resolved_doi", w->best.doi);
+            else if (ref->doi) cJSON_AddStringToObject(ro, "resolved_doi", ref->doi);
+            else cJSON_AddNullToObject(ro, "resolved_doi");
+            if (w->best.landing_url) cJSON_AddStringToObject(ro, "resolved_url", w->best.landing_url);
+            else if (w->best.pdf_url) cJSON_AddStringToObject(ro, "resolved_url", w->best.pdf_url);
+            else if (ref->url) cJSON_AddStringToObject(ro, "resolved_url", ref->url);
+            else cJSON_AddNullToObject(ro, "resolved_url");
+            cJSON_AddStringToObject(ro, "provider", w->best.provider ? w->best.provider : "openalex");
+        } else {
+            cJSON_AddStringToObject(ro, "resolved_title", (ref->title && ref->title[0]) ? ref->title : "");
+            cJSON_AddArrayToObject(ro, "resolved_authors");
+            if (ref->has_year) cJSON_AddNumberToObject(ro, "resolved_year", ref->year);
+            else cJSON_AddNullToObject(ro, "resolved_year");
+            if (ref->doi) cJSON_AddStringToObject(ro, "resolved_doi", ref->doi);
+            else cJSON_AddNullToObject(ro, "resolved_doi");
+            if (ref->url) cJSON_AddStringToObject(ro, "resolved_url", ref->url);
+            else cJSON_AddNullToObject(ro, "resolved_url");
+            cJSON_AddNullToObject(ro, "provider");
+        }
+
+        cJSON_AddItemToArray(rarr, ro);
+        free(w->local_authors_json);
+        st_discovered_paper_free(&w->best);
+    }
+
+    free(work);
+    st_extracted_refs_free(refs, ref_cnt);
+
+    size_t accessible_total = indexed_local + retrieved_ft;
+    double cov_pct = (cap_refs > 0) ? floor(((double)accessible_total / (double)cap_refs) * 1000.0 + 0.5) / 10.0 : 0.0;
+
+    cJSON_AddNumberToObject(rcov, "total_references", (double)cap_refs);
+    cJSON_AddNumberToObject(rcov, "indexed_local_count", (double)indexed_local);
+    cJSON_AddNumberToObject(rcov, "retrieved_full_text_count", (double)retrieved_ft);
+    cJSON_AddNumberToObject(rcov, "accessible_total_count", (double)accessible_total);
+    cJSON_AddNumberToObject(rcov, "metadata_only_paywalled_count", (double)meta_paywalled);
+    cJSON_AddNumberToObject(rcov, "retrieval_failed_count", (double)failed_cnt);
+    cJSON_AddNumberToObject(rcov, "unresolved_count", (double)unresolved_cnt);
+    cJSON_AddNumberToObject(rcov, "coverage_percent", cov_pct);
+    cJSON_AddBoolToObject(rcov, "incomplete_coverage", (cap_refs > 0 && accessible_total < cap_refs));
+    cJSON_AddItemToObject(rcov, "references", rarr);
+    return rcov;
+}
+
+/* ============================================================================
+ * 4. Core Unified / Online-Assisted Pipeline Executor
+ * ============================================================================ */
 
 static cJSON *execute_online_pipeline(
     StRepository *repo,
@@ -401,7 +1064,9 @@ static cJSON *execute_online_pipeline(
     if (out_cancelled) *out_cancelled = false;
     if (out_timed_out) *out_timed_out = false;
 
-    if (!online_opts || !online_opts->consent_external_search) {
+    bool is_unified = (online_opts && online_opts->unified_mode);
+
+    if (!is_unified && (!online_opts || !online_opts->consent_external_search)) {
         if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz,
                      "Explicit user consent is required before sending extracted keywords or phrases "
@@ -413,23 +1078,33 @@ static cJSON *execute_online_pipeline(
     StOnlineConfig env_cfg;
     st_load_online_config(&env_cfg);
 
-    int max_queries = online_opts->max_queries > 0 ? online_opts->max_queries : env_cfg.max_queries;
-    if (max_queries < 1) max_queries = 1;
-    if (max_queries > 8) max_queries = 8;
+    bool enable_online = is_unified ? online_opts->enable_online_discovery : true;
+    bool enable_ref_check = is_unified ? online_opts->enable_reference_check : false;
+    bool enable_semantic = is_unified ? online_opts->enable_semantic : false;
 
-    int max_cand_per_q = online_opts->max_candidates_per_query > 0
+    int def_q = is_unified ? 6 : env_cfg.max_queries;
+    int max_queries = (online_opts && online_opts->max_queries > 0) ? online_opts->max_queries : def_q;
+    if (max_queries < 1) max_queries = 1;
+    if (max_queries > 10) max_queries = 10;
+
+    int max_cand_per_q = (online_opts && online_opts->max_candidates_per_query > 0)
                              ? online_opts->max_candidates_per_query
                              : env_cfg.max_candidates_per_query;
     if (max_cand_per_q < 1) max_cand_per_q = 1;
     if (max_cand_per_q > 15) max_cand_per_q = 15;
 
-    int max_downloads = online_opts->max_downloads > 0 ? online_opts->max_downloads : env_cfg.max_downloads;
+    int def_dl = is_unified ? 8 : env_cfg.max_downloads;
+    int max_downloads = (online_opts && online_opts->max_downloads > 0) ? online_opts->max_downloads : def_dl;
     if (max_downloads < 1) max_downloads = 1;
-    if (max_downloads > 12) max_downloads = 12;
+    if (max_downloads > 15) max_downloads = 15;
 
-    int timeout_sec = online_opts->timeout_sec > 0 ? online_opts->timeout_sec : env_cfg.online_timeout_sec;
+    int max_ref_dl = (online_opts && online_opts->max_ref_downloads > 0) ? online_opts->max_ref_downloads : 25;
+    if (max_ref_dl > 50) max_ref_dl = 50;
+
+    int def_to = is_unified ? 180 : env_cfg.online_timeout_sec;
+    int timeout_sec = (online_opts && online_opts->timeout_sec > 0) ? online_opts->timeout_sec : def_to;
     if (timeout_sec < 5) timeout_sec = 5;
-    if (timeout_sec > 180) timeout_sec = 180;
+    if (timeout_sec > 300) timeout_sec = 300;
 
     long long start_ms = now_mono_ms();
     long long deadline_ms = start_ms + (long long)timeout_sec * 1000LL;
@@ -440,8 +1115,8 @@ static cJSON *execute_online_pipeline(
     /* Stage 1: Processing document */
     if (progress_cb) {
         progress_cb(progress_ctx, "processing_document", "Processing document",
-                    "Tokenizing document and extracting informative keywords and distinctive phrases.",
-                    8, &cov, NULL, 0);
+                    "Parsing document pages, excluding bibliography while preserving appendices, and extracting key phrases.",
+                    6, &cov, NULL, 0);
     }
 
     StAnalysisConfig cfg = analysis_cfg ? *analysis_cfg : st_default_config();
@@ -459,220 +1134,196 @@ static cJSON *execute_online_pipeline(
         return NULL;
     }
 
-    char **queries = NULL;
-    size_t query_cnt = 0;
-    st_generate_search_queries(&qdoc, max_queries, &queries, &query_cnt);
+    char **priority_docs = NULL;
+    size_t priority_cnt = 0, priority_cap = 0;
 
-    /* Stage 2: Searching academic databases */
-    if (progress_cb) {
-        char det[160];
-        snprintf(det, sizeof(det), "Searching academic catalogs using %zu extracted keyword & passage queries.", query_cnt);
-        progress_cb(progress_ctx, "searching_databases", "Searching academic databases",
-                    det, 22, &cov, queries, query_cnt);
+    /* Stage 2: Extract & Resolve References (Unified Workflow) */
+    cJSON *refs_cov_json = NULL;
+    if (enable_ref_check) {
+        /* Reserve ~65% of deadline for reference extraction + resolution */
+        long long ref_deadline = start_ms + (long long)((timeout_sec * 65) / 100) * 1000LL;
+        refs_cov_json = resolve_and_retrieve_references(
+            repo, &qdoc, enable_online, max_ref_dl, ref_deadline, cancel_flag,
+            &cov, progress_cb, progress_ctx,
+            &priority_docs, &priority_cnt, &priority_cap
+        );
     }
-
-    StDiscoveredPaper *all_cands = NULL;
-    size_t all_cnt = 0, all_cap = 0;
-
-    for (size_t q = 0; q < query_cnt; q++) {
-        if (cancel_flag && *cancel_flag) {
-            for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
-            free(all_cands);
-            st_free_search_queries(queries, query_cnt);
-            st_tokenized_doc_free(&qdoc);
-            if (out_cancelled) *out_cancelled = true;
-            return NULL;
-        }
-
-        long long rem_sec = (deadline_ms - now_mono_ms()) / 1000LL;
-        if (rem_sec <= 2) {
-            cov.provider_incomplete = true;
-            cov_add_warning(&cov, "Search time budget reached; continuing with candidates discovered so far.");
-            break;
-        }
-
-        const char *target_provider = (online_opts->provider_filter && online_opts->provider_filter[0])
-                                          ? online_opts->provider_filter
-                                          : "openalex";
-        bool use_oa_fulltext = (strcmp(target_provider, "openalex") == 0 && q > 0);
-
-        StSearchRequest sreq;
-        memset(&sreq, 0, sizeof(sreq));
-        sreq.query = queries[q];
-        sreq.field = use_oa_fulltext ? "fulltext" : "all";
-        sreq.provider = target_provider;
-        sreq.sort = "relevance";
-        sreq.open_access_only = (strcmp(target_provider, "openalex") == 0);
-        sreq.page = 1;
-        sreq.per_page = max_cand_per_q;
-        sreq.timeout_sec = (int)(rem_sec < env_cfg.per_request_timeout_sec ? rem_sec : env_cfg.per_request_timeout_sec);
-
-        StSearchResponse sr;
-        int search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
-        /* Fallback to OpenAlex general search if remote fulltext.search returns 0 hits for a phrase */
-        if (search_rc == 0 && sr.count == 0 && use_oa_fulltext && !(cancel_flag && *cancel_flag)) {
-            st_search_response_free(&sr);
-            sreq.field = "all";
-            search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
-        }
-        if (search_rc == 0) {
-            for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(&cov, sr.providers_searched[p]);
-            for (size_t w = 0; w < sr.warnings_count; w++) cov_add_warning(&cov, sr.warnings[w]);
-            if (sr.incomplete) cov.provider_incomplete = true;
-            cov.candidates_discovered += sr.total_raw_candidates;
-
-            if (sr.count > 0) {
-                if (all_cnt + sr.count > all_cap) {
-                    size_t next = (all_cap == 0) ? 16 : all_cap;
-                    while (next < all_cnt + sr.count) next *= 2;
-                    StDiscoveredPaper *g = (StDiscoveredPaper *)realloc(all_cands, next * sizeof(StDiscoveredPaper));
-                    if (g) {
-                        all_cands = g;
-                        all_cap = next;
-                    }
-                }
-                if (all_cnt + sr.count <= all_cap) {
-                    memcpy(all_cands + all_cnt, sr.papers, sr.count * sizeof(StDiscoveredPaper));
-                    all_cnt += sr.count;
-                    free(sr.papers);
-                    sr.papers = NULL;
-                    sr.count = 0;
-                }
-            }
-            st_search_response_free(&sr);
-        } else {
-            cov.provider_incomplete = true;
-            cov_add_warning(&cov, "External provider query failed.");
-        }
-
-        if (progress_cb) {
-            int pct = 22 + (int)(((q + 1) * 18) / (query_cnt > 0 ? query_cnt : 1));
-            char det[160];
-            snprintf(det, sizeof(det), "Completed query %zu of %zu (%zu raw candidates found).",
-                     q + 1, query_cnt, cov.candidates_discovered);
-            progress_cb(progress_ctx, "searching_databases", "Searching academic databases",
-                        det, pct, &cov, queries, query_cnt);
-        }
-    }
-
-    /* Deduplicate & rank candidates by relevance to submitted document */
-    all_cnt = st_deduplicate_candidates(all_cands, all_cnt);
-    cov.unique_candidates = all_cnt;
-
-    StWordFreqEntry *doc_kws = NULL;
-    size_t doc_kw_cnt = 0;
-    st_count_word_frequencies(qdoc.tokens, qdoc.token_count, true, 4, 25, &doc_kws, &doc_kw_cnt, NULL);
-
-    for (size_t i = 0; i < all_cnt; i++) {
-        all_cands[i].relevance_score = score_candidate_against_doc(&all_cands[i], doc_kws, doc_kw_cnt, queries, query_cnt);
-    }
-    st_word_freq_free(doc_kws, doc_kw_cnt);
-
-    if (all_cnt > 1) {
-        st_merge_sort(all_cands, all_cnt, sizeof(StDiscoveredPaper), cmp_ranked_cand, NULL);
-    }
-
-    /* Stage 3 & 4: Retrieving candidate papers + Indexing available full text */
-    if (progress_cb) {
-        char det[160];
-        snprintf(det, sizeof(det), "Evaluating top %zu unique candidates for legally accessible full text (max %d downloads).",
-                 all_cnt, max_downloads);
-        progress_cb(progress_ctx, "retrieving_papers", "Retrieving candidate papers",
-                    det, 45, &cov, queries, query_cnt);
-    }
-
-    int downloads_attempted = 0;
-    int downloads_succeeded = 0;
-    int max_attempts = max_downloads * 2;
-    for (size_t i = 0; i < all_cnt && downloads_succeeded < max_downloads && downloads_attempted < max_attempts; i++) {
-        if (cancel_flag && *cancel_flag) {
-            for (size_t j = 0; j < all_cnt; j++) st_discovered_paper_free(&all_cands[j]);
-            free(all_cands);
-            st_free_search_queries(queries, query_cnt);
-            st_tokenized_doc_free(&qdoc);
-            if (out_cancelled) *out_cancelled = true;
-            return NULL;
-        }
-
-        long long rem_sec = (deadline_ms - now_mono_ms()) / 1000LL;
-        if (rem_sec <= 2) {
-            cov.provider_incomplete = true;
-            cov_add_warning(&cov, "Retrieval time budget reached; proceeding to compare indexed papers.");
-            break;
-        }
-
-        /* If candidate is already locally indexed, count as cache hit without using a download slot */
-        if (all_cands[i].indexing_status && strcmp(all_cands[i].indexing_status, "indexed") == 0) {
-            cov.papers_retrieved++;
-            cov.papers_already_indexed++;
-            continue;
-        }
-
-        /* Skip closed/non-OA papers that have neither PDF URL nor arXiv ID nor DOI */
-        if (!all_cands[i].full_text_available && !all_cands[i].pdf_url && !all_cands[i].arxiv_id) {
-            cov.papers_inaccessible_or_failed++;
-            continue;
-        }
-
-        downloads_attempted++;
-        if (progress_cb) {
-            char det[220];
-            snprintf(det, sizeof(det), "Downloading OA paper %d/%d: %.120s",
-                     downloads_attempted, max_downloads, all_cands[i].title ? all_cands[i].title : "Paper");
-            int pct = 45 + (downloads_attempted * 20) / (max_downloads > 0 ? max_downloads : 1);
-            progress_cb(progress_ctx, "retrieving_papers", "Retrieving candidate papers",
-                        det, pct, &cov, queries, query_cnt);
-        }
-
-        StRetrieveOutcome ro;
-        int dl_t = (int)(rem_sec < env_cfg.per_request_timeout_sec ? rem_sec : env_cfg.per_request_timeout_sec);
-        int rc = st_retrieve_and_index_paper(repo, &all_cands[i], dl_t, cancel_flag, &ro);
-        if (ro.cancelled) {
-            for (size_t j = 0; j < all_cnt; j++) st_discovered_paper_free(&all_cands[j]);
-            free(all_cands);
-            st_free_search_queries(queries, query_cnt);
-            st_tokenized_doc_free(&qdoc);
-            if (out_cancelled) *out_cancelled = true;
-            return NULL;
-        }
-
-        if (rc == 0 && ro.success) {
-            downloads_succeeded++;
-            cov.papers_retrieved++;
-            if (ro.was_already_indexed) {
-                cov.papers_already_indexed++;
-            } else {
-                cov.papers_newly_indexed++;
-                if (progress_cb) {
-                    char det[220];
-                    snprintf(det, sizeof(det), "Indexed full text (%zu new): %.120s",
-                             cov.papers_newly_indexed, all_cands[i].title ? all_cands[i].title : "Paper");
-                    int pct = 65 + (int)((cov.papers_newly_indexed * 15) / (size_t)(max_downloads > 0 ? max_downloads : 1));
-                    if (pct > 80) pct = 80;
-                    progress_cb(progress_ctx, "indexing_full_text", "Indexing available full text",
-                                det, pct, &cov, queries, query_cnt);
-                }
-            }
-        } else {
-            cov.papers_inaccessible_or_failed++;
-        }
-    }
-
-    for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
-    free(all_cands);
 
     if (cancel_flag && *cancel_flag) {
+        cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
+        free(priority_docs);
+        st_tokenized_doc_free(&qdoc);
+        if (out_cancelled) *out_cancelled = true;
+        return NULL;
+    }
+
+    /* Stage 3 & 4: Search Online Academic Databases for Additional Uncited Sources */
+    char **queries = NULL;
+    size_t query_cnt = 0;
+    if (enable_online) {
+        st_generate_search_queries(&qdoc, max_queries, &queries, &query_cnt);
+
+        if (progress_cb) {
+            char det[180];
+            snprintf(det, sizeof(det), "Searching academic databases for uncited sources using %zu distinctive phrases.", query_cnt);
+            progress_cb(progress_ctx, "searching_databases", "Searching online databases",
+                        det, 54, &cov, queries, query_cnt);
+        }
+
+        StDiscoveredPaper *all_cands = NULL;
+        size_t all_cnt = 0, all_cap = 0;
+
+        for (size_t q = 0; q < query_cnt; q++) {
+            if (cancel_flag && *cancel_flag) {
+                for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
+                free(all_cands);
+                cJSON_Delete(refs_cov_json);
+                for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
+                free(priority_docs);
+                st_free_search_queries(queries, query_cnt);
+                st_tokenized_doc_free(&qdoc);
+                if (out_cancelled) *out_cancelled = true;
+                return NULL;
+            }
+
+            long long rem_sec = (deadline_ms - now_mono_ms()) / 1000LL;
+            if (rem_sec <= 10) {
+                cov.provider_incomplete = true;
+                cov_add_warning(&cov, "Search time budget reached; continuing with candidates discovered so far.");
+                break;
+            }
+
+            const char *target_provider = (online_opts && online_opts->provider_filter && online_opts->provider_filter[0])
+                                              ? online_opts->provider_filter
+                                              : "openalex";
+            bool use_oa_fulltext = (strcmp(target_provider, "openalex") == 0 && q > 0);
+
+            StSearchRequest sreq;
+            memset(&sreq, 0, sizeof(sreq));
+            sreq.query = queries[q];
+            sreq.field = use_oa_fulltext ? "fulltext" : "all";
+            sreq.provider = target_provider;
+            sreq.sort = "relevance";
+            sreq.open_access_only = (strcmp(target_provider, "openalex") == 0);
+            sreq.page = 1;
+            sreq.per_page = max_cand_per_q;
+            sreq.timeout_sec = (int)(rem_sec < env_cfg.per_request_timeout_sec ? rem_sec : env_cfg.per_request_timeout_sec);
+
+            StSearchResponse sr;
+            int search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+            if (search_rc == 0 && sr.count == 0 && use_oa_fulltext && !(cancel_flag && *cancel_flag)) {
+                st_search_response_free(&sr);
+                sreq.field = "all";
+                search_rc = st_academic_search(repo, &sreq, cancel_flag, &sr);
+            }
+            if (search_rc == 0) {
+                for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(&cov, sr.providers_searched[p]);
+                for (size_t w = 0; w < sr.warnings_count; w++) cov_add_warning(&cov, sr.warnings[w]);
+                if (sr.incomplete) cov.provider_incomplete = true;
+                cov.candidates_discovered += sr.total_raw_candidates;
+
+                if (sr.count > 0) {
+                    if (all_cnt + sr.count > all_cap) {
+                        size_t next = (all_cap == 0) ? 16 : all_cap;
+                        while (next < all_cnt + sr.count) next *= 2;
+                        StDiscoveredPaper *g = (StDiscoveredPaper *)realloc(all_cands, next * sizeof(StDiscoveredPaper));
+                        if (g) { all_cands = g; all_cap = next; }
+                    }
+                    if (all_cnt + sr.count <= all_cap) {
+                        memcpy(all_cands + all_cnt, sr.papers, sr.count * sizeof(StDiscoveredPaper));
+                        all_cnt += sr.count;
+                        free(sr.papers);
+                        sr.papers = NULL;
+                        sr.count = 0;
+                    }
+                }
+                st_search_response_free(&sr);
+            } else {
+                cov.provider_incomplete = true;
+                cov_add_warning(&cov, "External provider query failed.");
+            }
+        }
+
+        all_cnt = st_deduplicate_candidates(all_cands, all_cnt);
+        cov.unique_candidates = all_cnt;
+
+        StWordFreqEntry *doc_kws = NULL;
+        size_t doc_kw_cnt = 0;
+        st_count_word_frequencies(qdoc.tokens, qdoc.token_count, true, 4, 25, &doc_kws, &doc_kw_cnt, NULL);
+        for (size_t i = 0; i < all_cnt; i++) {
+            all_cands[i].relevance_score = score_candidate_against_doc(&all_cands[i], doc_kws, doc_kw_cnt, queries, query_cnt);
+        }
+        st_word_freq_free(doc_kws, doc_kw_cnt);
+
+        if (all_cnt > 1) {
+            st_merge_sort(all_cands, all_cnt, sizeof(StDiscoveredPaper), cmp_ranked_cand, NULL);
+        }
+
+        if (progress_cb) {
+            char det[180];
+            snprintf(det, sizeof(det), "Retrieving accessible full text for top %zu uncited candidates (max %d downloads).",
+                     all_cnt, max_downloads);
+            progress_cb(progress_ctx, "retrieving_papers", "Retrieving full-text sources",
+                        det, 64, &cov, queries, query_cnt);
+        }
+
+        int dl_attempted = 0, dl_succeeded = 0, max_attempts = max_downloads * 2;
+        for (size_t i = 0; i < all_cnt && dl_succeeded < max_downloads && dl_attempted < max_attempts; i++) {
+            if (cancel_flag && *cancel_flag) break;
+            long long rem_sec = (deadline_ms - now_mono_ms()) / 1000LL;
+            if (rem_sec <= 8) {
+                cov.provider_incomplete = true;
+                cov_add_warning(&cov, "Retrieval time budget reached; proceeding to comparison.");
+                break;
+            }
+            if (all_cands[i].indexing_status && strcmp(all_cands[i].indexing_status, "indexed") == 0) {
+                cov.papers_retrieved++;
+                cov.papers_already_indexed++;
+                if (all_cands[i].local_paper_id) {
+                    add_priority_doc(&priority_docs, &priority_cnt, &priority_cap, all_cands[i].local_paper_id);
+                }
+                continue;
+            }
+            if (!all_cands[i].full_text_available && !all_cands[i].pdf_url && !all_cands[i].arxiv_id && !all_cands[i].fulltext_xml_url) {
+                cov.papers_inaccessible_or_failed++;
+                continue;
+            }
+            dl_attempted++;
+            StRetrieveOutcome ro;
+            int dl_t = (int)(rem_sec < 8 ? rem_sec : 8);
+            int rc = st_retrieve_and_index_paper_ex(repo, &all_cands[i], NULL, 0, true, 150, dl_t, cancel_flag, &ro);
+            if (ro.cancelled) break;
+            if (rc == 0 && ro.success) {
+                dl_succeeded++;
+                cov.papers_retrieved++;
+                add_priority_doc(&priority_docs, &priority_cnt, &priority_cap, ro.paper_id);
+                if (ro.was_already_indexed) cov.papers_already_indexed++;
+                else cov.papers_newly_indexed++;
+            } else {
+                cov.papers_inaccessible_or_failed++;
+            }
+        }
+
+        for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
+        free(all_cands);
+    }
+
+    if (cancel_flag && *cancel_flag) {
+        cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
+        free(priority_docs);
         st_free_search_queries(queries, query_cnt);
         st_tokenized_doc_free(&qdoc);
         if (out_cancelled) *out_cancelled = true;
         return NULL;
     }
 
-    /* Stage 5: Comparing documents (exact same C17 DSA engine against local + newly indexed full-text papers) */
+    /* Stage 5: Hybrid Comparison (C17 Exact + Bounded LCS + Hybrid NLP Sequence Alignment + Semantic Embeddings) */
     if (progress_cb) {
-        progress_cb(progress_ctx, "comparing_documents", "Comparing documents",
-                    "Running rolling hash, winnowing, inverted index lookup, passage verification, and LCS.",
-                    84, &cov, queries, query_cnt);
+        progress_cb(progress_ctx, "comparing_documents", "Comparing sources (hybrid engine)",
+                    "Running rolling-hash exact matching, sequence alignment, and semantic embedding comparison.",
+                    80, &cov, queries, query_cnt);
     }
 
     st_repo_lock(repo);
@@ -689,32 +1340,52 @@ static cJSON *execute_online_pipeline(
     st_repo_unlock(repo);
 
     if (arc != 0) {
+        cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
+        free(priority_docs);
         st_free_search_queries(queries, query_cnt);
         st_tokenized_doc_free(&qdoc);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Similarity comparison failed.");
         return NULL;
     }
 
+    StHybridEnrichment hyb;
+    memset(&hyb, 0, sizeof(hyb));
+    if (is_unified && !(cancel_flag && *cancel_flag)) {
+        st_run_hybrid_nlp_enrichment(
+            repo, &qdoc, &analysis,
+            (const char *const *)priority_docs, priority_cnt,
+            enable_semantic, 60, cancel_flag, &hyb
+        );
+    }
+
     cov.papers_compared = analysis.total_indexed_docs;
 
-    /* Stage 6: Generating report */
+    /* Stage 6: Generating Consolidated Report */
     if (progress_cb) {
-        progress_cb(progress_ctx, "generating_report", "Generating report",
-                    "Computing similarity analytics, document metrics, and coverage transparency report.",
+        progress_cb(progress_ctx, "generating_report", "Generating consolidated report",
+                    "Computing deduplicated similarity, citation attribution, reference coverage, and analytics.",
                     95, &cov, queries, query_cnt);
     }
 
-    cJSON *cov_json = build_coverage_json(&cov, queries, query_cnt);
-    cJSON *report = st_create_and_save_report_ex(
-        repo, submission_title, parsed->file_format, &qdoc, &analysis, "online_assisted", cov_json
+    const char *mode_str = is_unified ? "unified" : "online_assisted";
+    cJSON *cov_json = build_coverage_json(&cov, queries, query_cnt, mode_str);
+    cJSON *report = st_create_and_save_report_v3(
+        repo, submission_title, parsed->file_format, &qdoc, &analysis,
+        mode_str, cov_json, refs_cov_json, hyb.semantic_review, hyb.semantic_matches
     );
+
     cJSON_Delete(cov_json);
+    cJSON_Delete(refs_cov_json);
+    st_hybrid_enrichment_free(&hyb);
     st_similarity_result_free(&analysis);
+    for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
+    free(priority_docs);
     st_free_search_queries(queries, query_cnt);
     st_tokenized_doc_free(&qdoc);
 
     if (!report && err_buf && err_sz > 0) {
-        snprintf(err_buf, err_sz, "Failed saving online-assisted similarity report.");
+        snprintf(err_buf, err_sz, "Failed saving consolidated similarity report.");
     }
     return report;
 }
@@ -735,8 +1406,35 @@ cJSON *st_run_online_analysis_sync(
     );
 }
 
+cJSON *st_run_unified_analysis_sync(
+    StRepository *repo,
+    const StParsedDoc *parsed,
+    const char *submission_title,
+    const StAnalysisConfig *analysis_cfg,
+    const StOnlineAnalysisOptions *online_opts,
+    const volatile int *cancel_flag,
+    char *err_buf,
+    size_t err_sz
+) {
+    StOnlineAnalysisOptions uopts;
+    if (online_opts) {
+        uopts = *online_opts;
+    } else {
+        memset(&uopts, 0, sizeof(uopts));
+        uopts.enable_online_discovery = true;
+        uopts.enable_reference_check = true;
+        uopts.enable_semantic = true;
+    }
+    uopts.unified_mode = true;
+    uopts.consent_external_search = true;
+    return execute_online_pipeline(
+        repo, parsed, submission_title, analysis_cfg, &uopts,
+        cancel_flag, NULL, NULL, NULL, NULL, err_buf, err_sz
+    );
+}
+
 /* ============================================================================
- * 4. Non-Blocking Background Job Manager (pthreads)
+ * 5. Non-Blocking Background Job Manager (pthreads)
  * ============================================================================ */
 
 #define ST_MAX_ONLINE_JOBS 32
@@ -744,7 +1442,7 @@ cJSON *st_run_online_analysis_sync(
 typedef struct {
     bool in_use;
     char job_id[48];
-    char status[24];       /* queued | running | completed | cancelled | failed | timed_out */
+    char status[24];
     char stage[40];
     char stage_label[64];
     char stage_detail[256];
@@ -758,7 +1456,6 @@ typedef struct {
     char report_id[64];
     char *report_json_str;
     char error[256];
-    /* Inputs owned by worker thread until freed */
     StRepository *repo;
     StParsedDoc parsed;
     char title[256];
@@ -851,13 +1548,13 @@ static void *online_job_worker(void *arg) {
         snprintf(j->status, sizeof(j->status), "completed");
         snprintf(j->stage, sizeof(j->stage), "completed");
         snprintf(j->stage_label, sizeof(j->stage_label), "Completed");
-        snprintf(j->stage_detail, sizeof(j->stage_detail), "Similarity report and analytics are ready.");
+        snprintf(j->stage_detail, sizeof(j->stage_detail), "Consolidated report and analytics are ready.");
         j->progress_percent = 100;
         snprintf(j->report_id, sizeof(j->report_id), "%s", rid);
         j->report_json_str = rep_str;
     } else {
         snprintf(j->status, sizeof(j->status), timed_out ? "timed_out" : "failed");
-        snprintf(j->error, sizeof(j->error), "%s", err[0] ? err : "Online-assisted analysis failed.");
+        snprintf(j->error, sizeof(j->error), "%s", err[0] ? err : "Document analysis failed.");
         snprintf(j->stage_detail, sizeof(j->stage_detail), "%s", j->error);
     }
     j->thread_active = false;
@@ -877,7 +1574,7 @@ int st_online_job_start(
     size_t err_sz
 ) {
     if (!repo || !parsed_take_ownership || !online_opts) return -1;
-    if (!online_opts->consent_external_search) {
+    if (!online_opts->unified_mode && !online_opts->consent_external_search) {
         if (err_buf && err_sz > 0) {
             snprintf(err_buf, err_sz,
                      "Explicit consent is required before sending extracted keywords or phrases "
@@ -887,7 +1584,6 @@ int st_online_job_start(
     }
 
     pthread_mutex_lock(&g_jobs_lock);
-    /* Find a free or oldest completed slot */
     int slot = -1;
     long long oldest_done = 0;
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
@@ -899,7 +1595,7 @@ int st_online_job_start(
     }
     if (slot < 0) {
         pthread_mutex_unlock(&g_jobs_lock);
-        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Too many concurrent online analysis jobs running.");
+        if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Too many concurrent analysis jobs running.");
         return -1;
     }
 
@@ -915,7 +1611,7 @@ int st_online_job_start(
     snprintf(j->status, sizeof(j->status), "queued");
     snprintf(j->stage, sizeof(j->stage), "processing_document");
     snprintf(j->stage_label, sizeof(j->stage_label), "Processing document");
-    snprintf(j->stage_detail, sizeof(j->stage_detail), "Starting online-assisted analysis...");
+    snprintf(j->stage_detail, sizeof(j->stage_detail), "Starting unified document analysis...");
     j->progress_percent = 2;
     j->started_ms = now_mono_ms();
     j->repo = repo;
@@ -928,7 +1624,7 @@ int st_online_job_start(
         snprintf(j->provider_filter_buf, sizeof(j->provider_filter_buf), "%s", online_opts->provider_filter);
         j->online_opts.provider_filter = j->provider_filter_buf;
     } else {
-        j->online_opts.provider_filter = "all";
+        j->online_opts.provider_filter = "openalex";
     }
     j->thread_active = true;
 
@@ -976,7 +1672,9 @@ cJSON *st_online_job_status_json(const char *job_id) {
     cJSON_AddNumberToObject(o, "progress_percent", j->progress_percent);
     long long end_t = j->finished_ms > 0 ? j->finished_ms : now_mono_ms();
     cJSON_AddNumberToObject(o, "elapsed_ms", (double)(end_t - j->started_ms));
-    cJSON_AddItemToObject(o, "coverage", build_coverage_json(&j->coverage, j->queries, j->query_cnt));
+    cJSON_AddItemToObject(o, "coverage",
+                          build_coverage_json(&j->coverage, j->queries, j->query_cnt,
+                                              j->online_opts.unified_mode ? "unified" : "online_assisted"));
     if (j->report_id[0]) cJSON_AddStringToObject(o, "report_id", j->report_id);
     else cJSON_AddNullToObject(o, "report_id");
     if (j->error[0]) cJSON_AddStringToObject(o, "error", j->error);
@@ -1014,8 +1712,7 @@ void st_online_jobs_shutdown(void) {
     }
     pthread_mutex_unlock(&g_jobs_lock);
 
-    /* Wait briefly for detached workers to observe cancel_flag and exit cleanly */
-    struct timespec ts = { 0, 50000000L }; /* 50 ms */
+    struct timespec ts = { 0, 50000000L };
     for (int wait = 0; wait < 40; wait++) {
         bool any = false;
         pthread_mutex_lock(&g_jobs_lock);

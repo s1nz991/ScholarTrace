@@ -286,6 +286,8 @@ int st_match_exact_passages_for_source_ex(
                                           : ST_DEFAULT_MIN_DISTINCT_MEANINGFUL_WORDS;
                 if (distinct_meaningful < req_distinct) {
                     acceptable = false;
+                } else if (st_is_common_academic_phrase_range(query_doc->tokens, ql, qr)) {
+                    acceptable = false;
                 }
             }
             if (acceptable) {

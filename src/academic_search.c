@@ -35,6 +35,8 @@ void st_discovered_paper_free(StDiscoveredPaper *p) {
     free(p->license_info);
     free(p->landing_url);
     free(p->pdf_url);
+    for (size_t i = 0; i < p->alt_pdf_count && i < 8; i++) free(p->alt_pdf_urls[i]);
+    for (size_t i = 0; i < p->oa_landing_count && i < 4; i++) free(p->oa_landing_urls[i]);
     free(p->fulltext_xml_url);
     free(p->inline_full_text);
     free(p->indexing_status);
@@ -115,6 +117,71 @@ static void extract_arxiv_id_from_url(const char *url, char *out, size_t out_sz)
     char err[64];
     if (st_validate_arxiv_input(tmp, out, out_sz, err, sizeof(err)) != 0) {
         out[0] = '\0';
+    }
+}
+
+static void normalize_https_url(const char *raw, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+    if (strncmp(raw, "https://", 8) == 0) {
+        snprintf(out, out_sz, "%s", raw);
+    } else if (strncmp(raw, "http://", 7) == 0) {
+        snprintf(out, out_sz, "https://%s", raw + 7);
+    }
+}
+
+static void add_alt_pdf_url(StDiscoveredPaper *p, const char *raw_url) {
+    if (!p || !raw_url || !*raw_url) return;
+    char norm[1024];
+    normalize_https_url(raw_url, norm, sizeof(norm));
+    if (!norm[0]) return;
+    if (!p->pdf_url) {
+        p->pdf_url = st_strdup(norm);
+        return;
+    }
+    if (strcmp(p->pdf_url, norm) == 0) return;
+    for (size_t i = 0; i < p->alt_pdf_count && i < 8; i++) {
+        if (p->alt_pdf_urls[i] && strcmp(p->alt_pdf_urls[i], norm) == 0) return;
+    }
+    if (p->alt_pdf_count < 8) {
+        p->alt_pdf_urls[p->alt_pdf_count++] = st_strdup(norm);
+    }
+}
+
+static void add_oa_landing_url(StDiscoveredPaper *p, const char *raw_url) {
+    if (!p || !raw_url || !*raw_url) return;
+    char norm[1024];
+    normalize_https_url(raw_url, norm, sizeof(norm));
+    if (!norm[0]) return;
+    for (size_t i = 0; i < p->oa_landing_count && i < 4; i++) {
+        if (p->oa_landing_urls[i] && strcmp(p->oa_landing_urls[i], norm) == 0) return;
+    }
+    if (p->oa_landing_count < 4) {
+        p->oa_landing_urls[p->oa_landing_count++] = st_strdup(norm);
+    }
+}
+
+static void extract_pmcid_from_str(const char *raw, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (!raw || !*raw) return;
+    const char *p = strstr(raw, "PMC");
+    if (!p) p = strstr(raw, "pmc/articles/");
+    if (!p) return;
+    if (strncmp(p, "pmc/articles/", 13) == 0) {
+        p += 13;
+        if (strncasecmp(p, "PMC", 3) == 0) p += 3;
+        char digits[32] = {0};
+        size_t w = 0;
+        while (*p && isdigit((unsigned char)*p) && w + 1 < sizeof(digits)) digits[w++] = *p++;
+        if (w >= 4) snprintf(out, out_sz, "PMC%s", digits);
+    } else {
+        p += 3;
+        char digits[32] = {0};
+        size_t w = 0;
+        while (*p && isdigit((unsigned char)*p) && w + 1 < sizeof(digits)) digits[w++] = *p++;
+        if (w >= 4) snprintf(out, out_sz, "PMC%s", digits);
     }
 }
 
@@ -279,6 +346,23 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
         if (lic) p->license_info = st_strdup(lic);
     }
 
+    /* Extract PMCID from OpenAlex ids object if present */
+    const cJSON *ids_obj = cJSON_GetObjectItemCaseSensitive(work, "ids");
+    if (cJSON_IsObject(ids_obj)) {
+        const char *pmc_raw = jstr(ids_obj, "pmcid");
+        if (pmc_raw) {
+            char pmc[48] = {0};
+            extract_pmcid_from_str(pmc_raw, pmc, sizeof(pmc));
+            if (pmc[0]) {
+                p->pmcid = st_strdup(pmc);
+                char xurl[256];
+                snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", pmc);
+                p->fulltext_xml_url = st_strdup(xurl);
+                p->open_access = true;
+            }
+        }
+    }
+
     /* Open access & PDF URL */
     const cJSON *oa = cJSON_GetObjectItemCaseSensitive(work, "open_access");
     if (cJSON_IsObject(oa)) {
@@ -286,36 +370,57 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
         const char *oas = jstr(oa, "oa_status");
         if (oas) p->oa_status = st_strdup(oas);
         const char *oa_url = jstr(oa, "oa_url");
-        if (oa_url && strncmp(oa_url, "https://", 8) == 0) {
-            /* If it looks like a direct PDF or arXiv link */
+        if (oa_url && *oa_url) {
             if (strstr(oa_url, ".pdf") || strstr(oa_url, "/pdf/")) {
-                p->pdf_url = st_strdup(oa_url);
+                add_alt_pdf_url(p, oa_url);
+            } else if (p->open_access) {
+                add_oa_landing_url(p, oa_url);
             }
             char aid[64];
             extract_arxiv_id_from_url(oa_url, aid, sizeof(aid));
             if (aid[0] && !p->arxiv_id) p->arxiv_id = st_strdup(aid);
+            if (!p->pmcid) {
+                char pmc[48];
+                extract_pmcid_from_str(oa_url, pmc, sizeof(pmc));
+                if (pmc[0]) {
+                    p->pmcid = st_strdup(pmc);
+                    char xurl[256];
+                    snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", pmc);
+                    p->fulltext_xml_url = st_strdup(xurl);
+                }
+            }
         }
     }
 
     const cJSON *best_oa = cJSON_GetObjectItemCaseSensitive(work, "best_oa_location");
     if (cJSON_IsObject(best_oa)) {
         const char *pdf = jstr(best_oa, "pdf_url");
-        if (pdf && strncmp(pdf, "https://", 8) == 0) {
-            free(p->pdf_url);
-            p->pdf_url = st_strdup(pdf);
+        if (pdf && *pdf) {
+            add_alt_pdf_url(p, pdf);
             p->open_access = true;
         }
         const char *lic = jstr(best_oa, "license");
         if (lic && !p->license_info) p->license_info = st_strdup(lic);
         const char *lp = jstr(best_oa, "landing_page_url");
-        if (lp) {
+        if (lp && *lp) {
+            add_oa_landing_url(p, lp);
             char aid[64];
             extract_arxiv_id_from_url(lp, aid, sizeof(aid));
             if (aid[0] && !p->arxiv_id) p->arxiv_id = st_strdup(aid);
+            if (!p->pmcid) {
+                char pmc[48];
+                extract_pmcid_from_str(lp, pmc, sizeof(pmc));
+                if (pmc[0]) {
+                    p->pmcid = st_strdup(pmc);
+                    char xurl[256];
+                    snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", pmc);
+                    p->fulltext_xml_url = st_strdup(xurl);
+                }
+            }
         }
     }
 
-    /* Inspect all locations for arXiv ID or HTTPS PDF URL */
+    /* Inspect ALL locations for arXiv ID, PMCID, HTTPS/HTTP-upgraded PDF URLs, and OA repository landing pages */
     const cJSON *locs = cJSON_GetObjectItemCaseSensitive(work, "locations");
     if (cJSON_IsArray(locs)) {
         int ln = cJSON_GetArraySize(locs);
@@ -323,6 +428,7 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
             const cJSON *loc = cJSON_GetArrayItem(locs, i);
             const char *lp = jstr(loc, "landing_page_url");
             const char *pu = jstr(loc, "pdf_url");
+            bool loc_oa = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(loc, "is_oa"));
             char aid[64] = {0};
             if (lp) extract_arxiv_id_from_url(lp, aid, sizeof(aid));
             if (!aid[0] && pu) extract_arxiv_id_from_url(pu, aid, sizeof(aid));
@@ -330,8 +436,23 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
                 p->arxiv_id = st_strdup(aid);
                 p->open_access = true;
             }
-            if (!p->pdf_url && pu && strncmp(pu, "https://", 8) == 0) {
-                p->pdf_url = st_strdup(pu);
+            if (!p->pmcid && lp) {
+                char pmc[48];
+                extract_pmcid_from_str(lp, pmc, sizeof(pmc));
+                if (pmc[0]) {
+                    p->pmcid = st_strdup(pmc);
+                    char xurl[256];
+                    snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", pmc);
+                    p->fulltext_xml_url = st_strdup(xurl);
+                    p->open_access = true;
+                }
+            }
+            if (pu && *pu) {
+                add_alt_pdf_url(p, pu);
+                p->open_access = true;
+            }
+            if (loc_oa && lp && *lp) {
+                add_oa_landing_url(p, lp);
                 p->open_access = true;
             }
         }
@@ -345,10 +466,10 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
             p->open_access = true;
         }
     }
-    if (p->arxiv_id && !p->pdf_url) {
+    if (p->arxiv_id) {
         char apdf[160];
         snprintf(apdf, sizeof(apdf), "https://arxiv.org/pdf/%s.pdf", p->arxiv_id);
-        p->pdf_url = st_strdup(apdf);
+        add_alt_pdf_url(p, apdf);
     }
 
     if (!p->landing_url && p->doi) {
@@ -357,7 +478,9 @@ static void parse_openalex_single_work(const cJSON *work, double base_score, StD
         p->landing_url = st_strdup(durl);
     }
 
-    p->full_text_available = (p->pdf_url != NULL && p->pdf_url[0] != '\0');
+    p->full_text_available = (p->pdf_url != NULL && p->pdf_url[0] != '\0') ||
+                             (p->fulltext_xml_url != NULL && p->fulltext_xml_url[0] != '\0') ||
+                             (p->oa_landing_count > 0);
     p->indexing_status = st_strdup(p->full_text_available ? "full_text_available" : "metadata_only");
 
     const cJSON *rscore = cJSON_GetObjectItemCaseSensitive(work, "relevance_score");
@@ -1250,6 +1373,225 @@ int st_unpaywall_lookup_doi(
     return rc;
 }
 
+static int parse_unpaywall_multi(
+    const char *json_text,
+    char out_pdf_urls[][1024],
+    size_t max_pdf_urls,
+    size_t *out_pdf_count,
+    char out_oa_landings[][1024],
+    size_t max_landings,
+    size_t *out_landing_count,
+    char *out_license,
+    size_t lic_sz
+) {
+    if (out_pdf_count) *out_pdf_count = 0;
+    if (out_landing_count) *out_landing_count = 0;
+    if (out_license && lic_sz > 0) out_license[0] = '\0';
+    if (!json_text || !*json_text) return -1;
+
+    cJSON *root = cJSON_Parse(json_text);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "is_oa"))) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    size_t pcnt = 0, lcnt = 0;
+    const cJSON *best = cJSON_GetObjectItemCaseSensitive(root, "best_oa_location");
+    if (cJSON_IsObject(best)) {
+        const char *lic = jstr(best, "license");
+        if (lic && out_license && lic_sz > 0) snprintf(out_license, lic_sz, "%s", lic);
+        const char *pdf = jstr(best, "url_for_pdf");
+        if (pdf && *pdf && pcnt < max_pdf_urls) {
+            normalize_https_url(pdf, out_pdf_urls[pcnt], 1024);
+            if (out_pdf_urls[pcnt][0]) pcnt++;
+        }
+        const char *lp = jstr(best, "url_for_landing_page");
+        if (lp && *lp && lcnt < max_landings) {
+            normalize_https_url(lp, out_oa_landings[lcnt], 1024);
+            if (out_oa_landings[lcnt][0]) lcnt++;
+        }
+    }
+
+    const cJSON *oa_locs = cJSON_GetObjectItemCaseSensitive(root, "oa_locations");
+    if (cJSON_IsArray(oa_locs)) {
+        int n = cJSON_GetArraySize(oa_locs);
+        for (int i = 0; i < n; i++) {
+            const cJSON *loc = cJSON_GetArrayItem(oa_locs, i);
+            const char *pdf = jstr(loc, "url_for_pdf");
+            if (pdf && *pdf && pcnt < max_pdf_urls) {
+                char norm[1024];
+                normalize_https_url(pdf, norm, sizeof(norm));
+                bool dup = false;
+                for (size_t j = 0; j < pcnt; j++) if (strcmp(out_pdf_urls[j], norm) == 0) dup = true;
+                if (!dup && norm[0]) snprintf(out_pdf_urls[pcnt++], 1024, "%s", norm);
+            }
+            const char *lp = jstr(loc, "url_for_landing_page");
+            if (lp && *lp && lcnt < max_landings) {
+                char norm[1024];
+                normalize_https_url(lp, norm, sizeof(norm));
+                bool dup = false;
+                for (size_t j = 0; j < lcnt; j++) if (strcmp(out_oa_landings[j], norm) == 0) dup = true;
+                if (!dup && norm[0]) snprintf(out_oa_landings[lcnt++], 1024, "%s", norm);
+            }
+        }
+    }
+
+    cJSON_Delete(root);
+    if (out_pdf_count) *out_pdf_count = pcnt;
+    if (out_landing_count) *out_landing_count = lcnt;
+    return (pcnt > 0 || lcnt > 0) ? 0 : -1;
+}
+
+int st_unpaywall_lookup_doi_multi(
+    StRepository *repo,
+    const char *doi,
+    const volatile int *cancel_flag,
+    char out_pdf_urls[][1024],
+    size_t max_pdf_urls,
+    size_t *out_pdf_count,
+    char out_oa_landings[][1024],
+    size_t max_landings,
+    size_t *out_landing_count,
+    char *out_license,
+    size_t lic_sz
+) {
+    if (out_pdf_count) *out_pdf_count = 0;
+    if (out_landing_count) *out_landing_count = 0;
+    if (!doi || !*doi) return -1;
+    StOnlineConfig cfg;
+    st_load_online_config(&cfg);
+    if (!cfg.unpaywall_email[0]) return -1;
+
+    char ndoi[256];
+    st_normalize_doi(doi, ndoi, sizeof(ndoi));
+    if (!ndoi[0]) return -1;
+
+    char cache_key[320];
+    snprintf(cache_key, sizeof(cache_key), "unpaywall:%s", ndoi);
+    if (repo) {
+        char *cached = st_repo_cache_get(repo, cache_key);
+        if (cached) {
+            int rc = parse_unpaywall_multi(cached, out_pdf_urls, max_pdf_urls, out_pdf_count,
+                                           out_oa_landings, max_landings, out_landing_count,
+                                           out_license, lic_sz);
+            free(cached);
+            return rc;
+        }
+    }
+
+    char *enc_doi = st_url_encode(ndoi);
+    char *enc_email = st_url_encode(cfg.unpaywall_email);
+    char url[768];
+    snprintf(url, sizeof(url), "https://api.unpaywall.org/v2/%s?email=%s",
+             enc_doi ? enc_doi : ndoi, enc_email ? enc_email : "");
+    free(enc_doi);
+    free(enc_email);
+
+    StHttpResponse resp;
+    int hrc = st_http_get(url, "unpaywall", NULL, 512U * 1024U, cfg.per_request_timeout_sec, 1, cancel_flag, &resp);
+    if (hrc != 0 || !resp.body) {
+        st_http_response_free(&resp);
+        return -1;
+    }
+    if (repo) st_repo_cache_put(repo, cache_key, "unpaywall", (const char *)resp.body, 3600);
+    int rc = parse_unpaywall_multi((const char *)resp.body, out_pdf_urls, max_pdf_urls, out_pdf_count,
+                                   out_oa_landings, max_landings, out_landing_count,
+                                   out_license, lic_sz);
+    st_http_response_free(&resp);
+    return rc;
+}
+
+int st_semantic_scholar_lookup_doi(
+    StRepository *repo,
+    const char *doi,
+    const volatile int *cancel_flag,
+    char *out_pdf_url,
+    size_t pdf_sz,
+    char *out_arxiv_id,
+    size_t arxiv_sz,
+    char *out_pmcid,
+    size_t pmcid_sz
+) {
+    if (out_pdf_url && pdf_sz > 0) out_pdf_url[0] = '\0';
+    if (out_arxiv_id && arxiv_sz > 0) out_arxiv_id[0] = '\0';
+    if (out_pmcid && pmcid_sz > 0) out_pmcid[0] = '\0';
+    if (!doi || !*doi) return -1;
+
+    char ndoi[256];
+    st_normalize_doi(doi, ndoi, sizeof(ndoi));
+    if (!ndoi[0]) return -1;
+
+    char cache_key[320];
+    snprintf(cache_key, sizeof(cache_key), "s2doi:%s", ndoi);
+    char *json_body = NULL;
+    if (repo) json_body = st_repo_cache_get(repo, cache_key);
+
+    if (!json_body) {
+        StOnlineConfig cfg;
+        st_load_online_config(&cfg);
+        char *enc_doi = st_url_encode(ndoi);
+        char url[768];
+        snprintf(url, sizeof(url),
+                 "https://api.semanticscholar.org/graph/v1/paper/DOI:%s?fields=openAccessPdf,externalIds",
+                 enc_doi ? enc_doi : ndoi);
+        free(enc_doi);
+        char hdr[320] = {0};
+        if (cfg.semantic_scholar_api_key[0]) {
+            snprintf(hdr, sizeof(hdr), "x-api-key: %s", cfg.semantic_scholar_api_key);
+        }
+        StHttpResponse resp;
+        int hrc = st_http_get(url, "semantic_scholar", hdr[0] ? hdr : NULL, 256U * 1024U, 10, 0, cancel_flag, &resp);
+        if (hrc != 0 || !resp.body) {
+            st_http_response_free(&resp);
+            return -1;
+        }
+        if (repo) st_repo_cache_put(repo, cache_key, "semantic_scholar", (const char *)resp.body, 3600);
+        json_body = st_strdup((const char *)resp.body);
+        st_http_response_free(&resp);
+    }
+
+    if (!json_body) return -1;
+    cJSON *root = cJSON_Parse(json_body);
+    free(json_body);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return -1;
+    }
+
+    bool found = false;
+    const cJSON *oapdf = cJSON_GetObjectItemCaseSensitive(root, "openAccessPdf");
+    if (cJSON_IsObject(oapdf)) {
+        const char *pu = jstr(oapdf, "url");
+        if (pu && *pu && out_pdf_url && pdf_sz > 0) {
+            normalize_https_url(pu, out_pdf_url, pdf_sz);
+            if (out_pdf_url[0]) found = true;
+        }
+    }
+    const cJSON *eids = cJSON_GetObjectItemCaseSensitive(root, "externalIds");
+    if (cJSON_IsObject(eids)) {
+        const char *aid = jstr(eids, "ArXiv");
+        if (aid && *aid && out_arxiv_id && arxiv_sz > 0) {
+            char err[64];
+            if (st_validate_arxiv_input(aid, out_arxiv_id, arxiv_sz, err, sizeof(err)) == 0) {
+                found = true;
+            }
+        }
+        const char *pmc = jstr(eids, "PubMedCentral");
+        if (pmc && *pmc && out_pmcid && pmcid_sz > 0) {
+            if (strncasecmp(pmc, "PMC", 3) == 0) snprintf(out_pmcid, pmcid_sz, "%s", pmc);
+            else snprintf(out_pmcid, pmcid_sz, "PMC%s", pmc);
+            found = true;
+        }
+    }
+    cJSON_Delete(root);
+    return found ? 0 : -1;
+}
+
 /* ============================================================================
  * 5. Candidate Deduplication via Separate-Chaining Hash Table (DSA)
  * ============================================================================ */
@@ -1347,6 +1689,13 @@ static void merge_candidate_into(StDiscoveredPaper *dst, StDiscoveredPaper *src)
     if (!dst->venue && src->venue) { dst->venue = src->venue; src->venue = NULL; }
     if (!dst->license_info && src->license_info) { dst->license_info = src->license_info; src->license_info = NULL; }
     if (!dst->pdf_url && src->pdf_url) { dst->pdf_url = src->pdf_url; src->pdf_url = NULL; }
+    else if (src->pdf_url) { add_alt_pdf_url(dst, src->pdf_url); }
+    for (size_t i = 0; i < src->alt_pdf_count && i < 8; i++) {
+        if (src->alt_pdf_urls[i]) add_alt_pdf_url(dst, src->alt_pdf_urls[i]);
+    }
+    for (size_t i = 0; i < src->oa_landing_count && i < 4; i++) {
+        if (src->oa_landing_urls[i]) add_oa_landing_url(dst, src->oa_landing_urls[i]);
+    }
     if (!dst->fulltext_xml_url && src->fulltext_xml_url) { dst->fulltext_xml_url = src->fulltext_xml_url; src->fulltext_xml_url = NULL; }
     if (!dst->inline_full_text && src->inline_full_text) { dst->inline_full_text = src->inline_full_text; src->inline_full_text = NULL; }
     if (!dst->landing_url && src->landing_url) { dst->landing_url = src->landing_url; src->landing_url = NULL; }
@@ -2088,7 +2437,7 @@ int st_academic_search(
     bool run_arxiv = (strcmp(prov, "all") == 0 || strcmp(prov, "arxiv") == 0);
     bool run_core = (strcmp(prov, "core") == 0) ||
                     (strcmp(prov, "all") == 0 && cfg.core_api_key[0] != '\0');
-    bool run_epmc = (strcmp(prov, "europe_pmc") == 0);
+    bool run_epmc = (strcmp(prov, "europe_pmc") == 0) || (strcmp(prov, "all") == 0);
     bool run_s2 = (strcmp(prov, "semantic_scholar") == 0) ||
                   (strcmp(prov, "all") == 0 && cfg.semantic_scholar_api_key[0] != '\0');
 

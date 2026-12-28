@@ -96,6 +96,14 @@ export async function importDiscoveredPaper(paperPayload) {
   return data;
 }
 
+export async function startUnifiedAnalysis(formData) {
+  const resp = await fetch(`${API_BASE}/analyze/unified`, {
+    method: 'POST',
+    body: formData,
+  });
+  return handleResponse(resp);
+}
+
 export async function analyzeSubmission(formData) {
   const resp = await fetch(`${API_BASE}/analyze`, {
     method: 'POST',
@@ -123,6 +131,9 @@ export async function cancelOnlineAnalysisJob(jobId) {
   });
   return handleResponse(resp);
 }
+
+export const fetchAnalysisJob = fetchOnlineAnalysisJob;
+export const cancelAnalysisJob = cancelOnlineAnalysisJob;
 
 export async function fetchRecentReports(limit = 15) {
   const resp = await fetch(`${API_BASE}/reports?limit=${limit}`);

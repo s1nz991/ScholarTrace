@@ -122,7 +122,11 @@ export default function App() {
         )}
 
         {page === 'report' && (
-          <ReportPage report={activeReport} onNavigate={navigateTo} />
+          <ReportPage
+            report={activeReport}
+            onNavigate={navigateTo}
+            onCorpusChanged={refreshGlobalData}
+          />
         )}
       </main>
     </div>

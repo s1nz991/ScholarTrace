@@ -20,6 +20,11 @@ bool st_is_stop_word(const char *normalized_word);
 /* Returns true iff word has >= 2 chars, at least one letter, is not purely numeric, and is not a stop word. */
 bool st_is_meaningful_word(const char *word);
 
+/* Returns true iff a short matched span is purely common academic boilerplate / generic phrasing
+ * (e.g. "in this paper we propose", "the remainder of this paper is organized as follows"). */
+bool st_is_common_academic_phrase_range(const StToken *tokens, size_t start, size_t end);
+bool st_is_common_academic_phrase_indices(const StToken *tokens, size_t token_count, const size_t *indices, size_t index_count);
+
 /* Count distinct meaningful non-stop words in tokens[start..end). Optionally outputs total meaningful count. */
 size_t st_count_distinct_meaningful_range(
     const StToken *tokens,

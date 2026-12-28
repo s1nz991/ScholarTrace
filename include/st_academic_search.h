@@ -28,6 +28,10 @@ typedef struct {
     char *license_info;
     char *landing_url;
     char *pdf_url;
+    char *alt_pdf_urls[8];
+    size_t alt_pdf_count;
+    char *oa_landing_urls[4];
+    size_t oa_landing_count;
     char *fulltext_xml_url;
     char *inline_full_text; /* optional verified fullText returned by CORE v3 */
     bool full_text_available;
@@ -97,6 +101,34 @@ int st_unpaywall_lookup_doi(
     size_t lic_sz,
     char *out_oa_status,
     size_t status_sz
+);
+
+/* Multi-location Unpaywall DOI lookup returning up to max_urls OA PDF URLs + OA landing URLs. */
+int st_unpaywall_lookup_doi_multi(
+    StRepository *repo,
+    const char *doi,
+    const volatile int *cancel_flag,
+    char out_pdf_urls[][1024],
+    size_t max_pdf_urls,
+    size_t *out_pdf_count,
+    char out_oa_landings[][1024],
+    size_t max_landings,
+    size_t *out_landing_count,
+    char *out_license,
+    size_t lic_sz
+);
+
+/* Semantic Scholar DOI lookup for legal openAccessPdf + arXiv/PMC IDs. */
+int st_semantic_scholar_lookup_doi(
+    StRepository *repo,
+    const char *doi,
+    const volatile int *cancel_flag,
+    char *out_pdf_url,
+    size_t pdf_sz,
+    char *out_arxiv_id,
+    size_t arxiv_sz,
+    char *out_pmcid,
+    size_t pmcid_sz
 );
 
 /* Deduplicate an array of discovered papers using a C separate-chaining hash table

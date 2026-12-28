@@ -3,6 +3,9 @@
 #include "st_report.h"
 #include "st_analytics.h"
 #include "st_merge_sort.h"
+#include "st_reference_extractor.h"
+
+#include <ctype.h>
 
 #include <inttypes.h>
 #include <math.h>
@@ -186,14 +189,61 @@ static cJSON *intervals_to_json(const StInterval *ivs, size_t count) {
     return arr;
 }
 
-cJSON *st_create_and_save_report_ex(
+static int find_ref_num_for_doc(const cJSON *references_coverage_json, const char *doc_id) {
+    if (!references_coverage_json || !doc_id || !*doc_id) return 0;
+    const cJSON *items = cJSON_GetObjectItemCaseSensitive(references_coverage_json, "references");
+    if (!cJSON_IsArray(items)) return 0;
+    int n = cJSON_GetArraySize(items);
+    for (int i = 0; i < n; i++) {
+        const cJSON *it = cJSON_GetArrayItem(items, i);
+        const cJSON *pid = cJSON_GetObjectItemCaseSensitive(it, "local_paper_id");
+        if (cJSON_IsString(pid) && pid->valuestring && strcmp(pid->valuestring, doc_id) == 0) {
+            const cJSON *rnum = cJSON_GetObjectItemCaseSensitive(it, "ref_number");
+            if (cJSON_IsNumber(rnum)) return rnum->valueint;
+        }
+    }
+    return 0;
+}
+
+static void extract_surname_from_authors_json(const cJSON *authors_arr, char *out_buf, size_t out_sz) {
+    if (!out_buf || out_sz == 0) return;
+    out_buf[0] = '\0';
+    if (!cJSON_IsArray(authors_arr) || cJSON_GetArraySize(authors_arr) == 0) return;
+    const cJSON *first = cJSON_GetArrayItem(authors_arr, 0);
+    if (!cJSON_IsString(first) || !first->valuestring) return;
+    const char *s = first->valuestring;
+    /* Last whitespace-separated alpha token is typically surname */
+    const char *best_s = NULL;
+    size_t best_l = 0;
+    const char *p = s;
+    while (*p) {
+        while (*p && !isalpha((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *ws = p;
+        while (*p && (isalpha((unsigned char)*p) || *p == '-' || (unsigned char)*p >= 0x80)) p++;
+        if ((size_t)(p - ws) >= 2) {
+            best_s = ws;
+            best_l = (size_t)(p - ws);
+        }
+    }
+    if (best_s && best_l > 0) {
+        if (best_l >= out_sz) best_l = out_sz - 1;
+        memcpy(out_buf, best_s, best_l);
+        out_buf[best_l] = '\0';
+    }
+}
+
+cJSON *st_create_and_save_report_v3(
     StRepository *repo,
     const char *submission_title,
     const char *submission_format,
     const StTokenizedDoc *query_doc,
     const StSimilarityResult *analysis,
     const char *analysis_mode,
-    const cJSON *coverage_json
+    const cJSON *coverage_json,
+    const cJSON *references_coverage_json,
+    const cJSON *semantic_review_json,
+    const cJSON *semantic_matches_json
 ) {
     if (!repo || !query_doc || !analysis) return NULL;
 
@@ -202,7 +252,7 @@ cJSON *st_create_and_save_report_ex(
     generate_report_id(report_id, sizeof(report_id));
     format_utc_now(created_at, sizeof(created_at));
 
-    const char *mode = (analysis_mode && *analysis_mode) ? analysis_mode : "local";
+    const char *mode = (analysis_mode && *analysis_mode) ? analysis_mode : "unified";
 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddStringToObject(root, "report_id", report_id);
@@ -274,6 +324,7 @@ cJSON *st_create_and_save_report_ex(
     for (size_t i = 0; i < analysis->ranked_source_count; i++) {
         const StSourceSimilarity *src = &analysis->ranked_sources[i];
         const StPaperRecord *meta = st_repo_find_paper(repo, src->doc_id);
+        int ref_num = find_ref_num_for_doc(references_coverage_json, src->doc_id);
         cJSON *so = cJSON_CreateObject();
         cJSON_AddNumberToObject(so, "rank", (double)(i + 1));
         cJSON_AddNumberToObject(so, "color_index", (double)(i % 8));
@@ -290,6 +341,9 @@ cJSON *st_create_and_save_report_ex(
         if (meta && meta->license_info) cJSON_AddStringToObject(so, "license", meta->license_info);
         else cJSON_AddNullToObject(so, "license");
         cJSON_AddStringToObject(so, "source_type", meta && meta->source_type ? meta->source_type : "uploaded_reference");
+        cJSON_AddBoolToObject(so, "is_cited_reference", ref_num > 0);
+        if (ref_num > 0) cJSON_AddNumberToObject(so, "cited_ref_number", ref_num);
+        else cJSON_AddNullToObject(so, "cited_ref_number");
         cJSON_AddNumberToObject(so, "exact_matched_tokens", (double)src->exact_matched_tokens);
         cJSON_AddNumberToObject(so, "additional_approx_tokens", (double)src->additional_approx_tokens);
         cJSON_AddNumberToObject(so, "total_matched_tokens", (double)src->total_matched_tokens);
@@ -302,16 +356,18 @@ cJSON *st_create_and_save_report_ex(
         cJSON_AddItemToArray(ranked_arr, so);
     }
 
-    /* Enriched passages + segment metadata */
+    /* Enriched passages + citation classification + segment metadata */
     StSegPassageMeta *pmeta = NULL;
     if (analysis->all_passage_count > 0) {
         pmeta = (StSegPassageMeta *)calloc(analysis->all_passage_count, sizeof(StSegPassageMeta));
     }
 
+    size_t cited_p_cnt = 0, uncited_p_cnt = 0;
     cJSON *passages_arr = cJSON_AddArrayToObject(root, "passages");
     for (size_t i = 0; i < analysis->all_passage_count; i++) {
         const StMatchedPassage *p = &analysis->all_passages[i];
         const StPaperRecord *meta = st_repo_find_paper(repo, p->doc_id);
+        int ref_num = find_ref_num_for_doc(references_coverage_json, p->doc_id);
 
         int rank = 999;
         int color_idx = 0;
@@ -340,15 +396,31 @@ cJSON *st_create_and_save_report_ex(
                                  ? (floor(((double)p->matched_token_count / (double)analysis->eligible_query_tokens) * 10000.0 + 0.5) / 100.0)
                                  : 0.0;
 
+        cJSON *authors = meta && meta->authors_json ? cJSON_Parse(meta->authors_json) : cJSON_CreateArray();
+        if (!authors) authors = cJSON_CreateArray();
+        char surname[96] = {0};
+        extract_surname_from_authors_json(authors, surname, sizeof(surname));
+        char cite_marker[64] = {0};
+        bool is_cited = st_detect_passage_citation(
+            query_doc->full_text, query_doc->full_text_len,
+            p->query_char_start, p->query_char_end,
+            ref_num, surname, (meta && meta->has_year) ? meta->year : 0,
+            cite_marker, sizeof(cite_marker)
+        );
+        if (is_cited) cited_p_cnt++;
+        else uncited_p_cnt++;
+
         cJSON *po = cJSON_CreateObject();
         cJSON_AddStringToObject(po, "passage_id", pid);
         cJSON_AddStringToObject(po, "doc_id", p->doc_id);
         cJSON_AddStringToObject(po, "match_type", p->match_type == ST_MATCH_EXACT ? "exact" : "potential_modified");
+        cJSON_AddStringToObject(po, "citation_status", is_cited ? "cited" : "uncited");
+        if (is_cited && cite_marker[0]) cJSON_AddStringToObject(po, "citation_marker", cite_marker);
+        else cJSON_AddNullToObject(po, "citation_marker");
         cJSON_AddNumberToObject(po, "source_rank", rank);
         cJSON_AddNumberToObject(po, "color_index", color_idx);
         cJSON_AddStringToObject(po, "paper_title", meta ? meta->title : p->doc_id);
-        cJSON *authors = meta && meta->authors_json ? cJSON_Parse(meta->authors_json) : cJSON_CreateArray();
-        cJSON_AddItemToObject(po, "authors", authors ? authors : cJSON_CreateArray());
+        cJSON_AddItemToObject(po, "authors", authors);
         if (meta && meta->has_year) cJSON_AddNumberToObject(po, "year", meta->year);
         else cJSON_AddNullToObject(po, "year");
         if (meta && meta->doi) cJSON_AddStringToObject(po, "doi", meta->doi);
@@ -376,6 +448,82 @@ cJSON *st_create_and_save_report_ex(
         cJSON_AddItemToArray(passages_arr, po);
     }
 
+    cJSON_AddNumberToObject(summary, "cited_passage_count", (double)cited_p_cnt);
+    cJSON_AddNumberToObject(summary, "uncited_passage_count", (double)uncited_p_cnt);
+
+    /* Separate semantic review & passages (enriched with citation status) */
+    cJSON *sem_matches_copy = cJSON_CreateArray();
+    if (cJSON_IsArray(semantic_matches_json)) {
+        int smn = cJSON_GetArraySize(semantic_matches_json);
+        for (int i = 0; i < smn; i++) {
+            cJSON *item = cJSON_Duplicate(cJSON_GetArrayItem(semantic_matches_json, i), true);
+            if (!item) continue;
+            const cJSON *jdoc = cJSON_GetObjectItemCaseSensitive(item, "doc_id");
+            const cJSON *jcs = cJSON_GetObjectItemCaseSensitive(item, "query_char_start");
+            const cJSON *jce = cJSON_GetObjectItemCaseSensitive(item, "query_char_end");
+            const cJSON *jauths = cJSON_GetObjectItemCaseSensitive(item, "authors");
+            const cJSON *jyr = cJSON_GetObjectItemCaseSensitive(item, "year");
+            int rnum = cJSON_IsString(jdoc) ? find_ref_num_for_doc(references_coverage_json, jdoc->valuestring) : 0;
+            char sname[96] = {0};
+            extract_surname_from_authors_json(jauths, sname, sizeof(sname));
+            char cmarker[64] = {0};
+            bool cited = st_detect_passage_citation(
+                query_doc->full_text, query_doc->full_text_len,
+                cJSON_IsNumber(jcs) ? (size_t)jcs->valuedouble : 0,
+                cJSON_IsNumber(jce) ? (size_t)jce->valuedouble : 0,
+                rnum, sname, cJSON_IsNumber(jyr) ? jyr->valueint : 0,
+                cmarker, sizeof(cmarker)
+            );
+            cJSON_AddStringToObject(item, "citation_status", cited ? "cited" : "uncited");
+            if (cited && cmarker[0]) cJSON_AddStringToObject(item, "citation_marker", cmarker);
+            else cJSON_AddNullToObject(item, "citation_marker");
+            cJSON_AddItemToArray(sem_matches_copy, item);
+        }
+    }
+    cJSON_AddItemToObject(root, "semantic_matches", sem_matches_copy);
+
+    if (cJSON_IsObject(semantic_review_json)) {
+        cJSON *sr_copy = cJSON_Duplicate(semantic_review_json, true);
+        cJSON_AddItemToObject(root, "semantic_review", sr_copy);
+        const cJSON *spct = cJSON_GetObjectItemCaseSensitive(sr_copy, "semantic_similarity_percent");
+        const cJSON *smcnt = cJSON_GetObjectItemCaseSensitive(sr_copy, "semantic_match_count");
+        cJSON_AddNumberToObject(summary, "semantic_relatedness_percent", cJSON_IsNumber(spct) ? spct->valuedouble : 0.0);
+        cJSON_AddNumberToObject(summary, "semantic_passage_count", cJSON_IsNumber(smcnt) ? smcnt->valuedouble : 0.0);
+    } else {
+        cJSON *sr = cJSON_AddObjectToObject(root, "semantic_review");
+        cJSON_AddStringToObject(sr, "embedding_backend", "not_run");
+        cJSON_AddBoolToObject(sr, "dense_embeddings_active", false);
+        cJSON_AddNumberToObject(sr, "reviewed_passages_count", 0);
+        cJSON_AddNumberToObject(sr, "semantic_match_count", 0);
+        cJSON_AddNumberToObject(sr, "paraphrase_candidate_count", 0);
+        cJSON_AddNumberToObject(sr, "semantic_related_count", 0);
+        cJSON_AddNumberToObject(sr, "semantic_similarity_percent", 0.0);
+        cJSON_AddNumberToObject(sr, "max_cosine_similarity", 0.0);
+        cJSON_AddNumberToObject(sr, "avg_cosine_similarity", 0.0);
+        cJSON_AddStringToObject(
+            sr, "review_note",
+            "Semantic relatedness is reported separately from lexical textual similarity for human academic review."
+        );
+        cJSON_AddNumberToObject(summary, "semantic_relatedness_percent", 0.0);
+        cJSON_AddNumberToObject(summary, "semantic_passage_count", 0.0);
+    }
+
+    /* Reference retrieval coverage */
+    if (cJSON_IsObject(references_coverage_json)) {
+        cJSON_AddItemToObject(root, "references_coverage", cJSON_Duplicate(references_coverage_json, true));
+    } else {
+        cJSON *rc = cJSON_AddObjectToObject(root, "references_coverage");
+        cJSON_AddNumberToObject(rc, "total_references", 0);
+        cJSON_AddNumberToObject(rc, "indexed_local_count", 0);
+        cJSON_AddNumberToObject(rc, "retrieved_full_text_count", 0);
+        cJSON_AddNumberToObject(rc, "accessible_total_count", 0);
+        cJSON_AddNumberToObject(rc, "metadata_only_paywalled_count", 0);
+        cJSON_AddNumberToObject(rc, "retrieval_failed_count", 0);
+        cJSON_AddNumberToObject(rc, "unresolved_count", 0);
+        cJSON_AddNumberToObject(rc, "coverage_percent", 0.0);
+        cJSON_AddArrayToObject(rc, "references");
+    }
+
     cJSON_AddStringToObject(root, "submitted_text", query_doc->full_text ? query_doc->full_text : "");
     cJSON *ps_arr = cJSON_AddArrayToObject(root, "page_spans");
     for (size_t i = 0; i < query_doc->page_count; i++) {
@@ -396,6 +544,14 @@ cJSON *st_create_and_save_report_ex(
     /* Attach real report & document content analytics */
     cJSON *analytics_json = st_build_report_analytics_json(query_doc, analysis, ranked_arr, passages_arr);
     if (analytics_json) {
+        /* Add exact-vs-modified + cited-vs-uncited breakdown for dashboard chart */
+        cJSON *mtd = cJSON_AddObjectToObject(analytics_json, "match_type_distribution");
+        cJSON_AddNumberToObject(mtd, "exact_passages", (double)exact_p_cnt);
+        cJSON_AddNumberToObject(mtd, "modified_passages", (double)mod_p_cnt);
+        cJSON_AddNumberToObject(mtd, "cited_passages", (double)cited_p_cnt);
+        cJSON_AddNumberToObject(mtd, "uncited_passages", (double)uncited_p_cnt);
+        cJSON_AddNumberToObject(mtd, "exact_words", (double)analysis->unique_exact_matched_tokens);
+        cJSON_AddNumberToObject(mtd, "modified_words", (double)analysis->unique_additional_approx_tokens);
         cJSON_AddItemToObject(root, "analytics", analytics_json);
     }
 
@@ -419,9 +575,9 @@ cJSON *st_create_and_save_report_ex(
         cJSON_AddArrayToObject(cov, "provider_warnings");
         cJSON_AddStringToObject(
             cov, "transparency_note",
-            "Local analysis compared this document strictly against locally indexed full-text papers in this "
-            "ScholarTrace repository. Similarity results apply only to the documents compared and do not "
-            "claim exhaustive internet-wide coverage or guaranteed plagiarism detection."
+            "Similarity results apply strictly to full-text documents actually compared in the local "
+            "repository plus legally retrieved open-access sources. Paywalled or unavailable references "
+            "cannot be compared until legally obtained PDFs are uploaded to the repository."
         );
     }
 
@@ -442,6 +598,21 @@ cJSON *st_create_and_save_report_ex(
         free(serialized);
     }
     return root;
+}
+
+cJSON *st_create_and_save_report_ex(
+    StRepository *repo,
+    const char *submission_title,
+    const char *submission_format,
+    const StTokenizedDoc *query_doc,
+    const StSimilarityResult *analysis,
+    const char *analysis_mode,
+    const cJSON *coverage_json
+) {
+    return st_create_and_save_report_v3(
+        repo, submission_title, submission_format, query_doc, analysis,
+        analysis_mode, coverage_json, NULL, NULL, NULL
+    );
 }
 
 cJSON *st_create_and_save_report(
@@ -502,14 +673,37 @@ void st_print_terminal_report(FILE *out, const cJSON *report) {
             jnum(met, "execution_time_ms"),
             jnum(met, "k"), jnum(met, "w"), jnum(met, "min_passage_length"));
     const cJSON *cov = cJSON_GetObjectItemCaseSensitive(report, "coverage");
-    if (cov && strcmp(jstr(report, "analysis_mode", "local"), "online_assisted") == 0) {
-        fprintf(out, "Analysis Mode            : Online-assisted (candidates: %.0f raw / %.0f unique, retrieved: %.0f, newly indexed: %.0f, compared: %.0f, unavailable/failed: %.0f)\n",
+    const char *amode = jstr(report, "analysis_mode", "local");
+    if (cov && (strcmp(amode, "online_assisted") == 0 || strcmp(amode, "unified") == 0)) {
+        fprintf(out, "Analysis Mode            : %s (candidates: %.0f raw / %.0f unique, retrieved: %.0f, newly indexed: %.0f, compared: %.0f, unavailable/failed: %.0f)\n",
+                strcmp(amode, "unified") == 0 ? "Unified Analyze Document" : "Online-assisted",
                 jnum(cov, "candidates_discovered"),
                 jnum(cov, "unique_candidates"),
                 jnum(cov, "papers_retrieved"),
                 jnum(cov, "papers_newly_indexed"),
                 jnum(cov, "papers_compared"),
                 jnum(cov, "papers_inaccessible_or_failed"));
+    }
+    const cJSON *rcov = cJSON_GetObjectItemCaseSensitive(report, "references_coverage");
+    if (rcov && jnum(rcov, "total_references") > 0) {
+        fprintf(out, "Reference Coverage       : %.0f/%.0f full text (%.1f%%) [%.0f local, %.0f retrieved, %.0f paywalled/meta-only, %.0f failed, %.0f unresolved]\n",
+                jnum(rcov, "accessible_total_count"),
+                jnum(rcov, "total_references"),
+                jnum(rcov, "coverage_percent"),
+                jnum(rcov, "indexed_local_count"),
+                jnum(rcov, "retrieved_full_text_count"),
+                jnum(rcov, "metadata_only_paywalled_count"),
+                jnum(rcov, "retrieval_failed_count"),
+                jnum(rcov, "unresolved_count"));
+    }
+    const cJSON *srev = cJSON_GetObjectItemCaseSensitive(report, "semantic_review");
+    if (srev && jnum(srev, "reviewed_passages_count") > 0) {
+        fprintf(out, "Semantic Review (Sep.)   : %.2f%% (%.0f passages: %.0f paraphrase, %.0f related | backend: %s)\n",
+                jnum(srev, "semantic_similarity_percent"),
+                jnum(srev, "semantic_match_count"),
+                jnum(srev, "paraphrase_candidate_count"),
+                jnum(srev, "semantic_related_count"),
+                jstr(srev, "embedding_backend", "-"));
     }
     fprintf(out, "------------------------------------------------------------------------\n");
     fprintf(out, "NOTICE: %s\n", jstr(report, "disclaimer", ""));

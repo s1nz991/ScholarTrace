@@ -220,10 +220,13 @@ static bool validate_modified_subregion(
     size_t distinct_meaningful = st_count_distinct_meaningful_indices(
         query_doc->tokens, query_doc->token_count, idx_buf, aligned_cnt, &total_meaningful
     );
+    bool is_boilerplate = exclude_insignificant &&
+        st_is_common_academic_phrase_indices(query_doc->tokens, query_doc->token_count, idx_buf, aligned_cnt);
     if (idx_buf != stack_idx) free(idx_buf);
 
     /* Never accept stop-word-only / non-meaningful-only alignments */
     if (total_meaningful == 0) return false;
+    if (is_boilerplate) return false;
 
     if (!exclude_insignificant) return true;
 

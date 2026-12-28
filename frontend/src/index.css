@@ -920,6 +920,34 @@ select:focus-visible,
   gap: 10px;
 }
 
+.excerpt-compare-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.citation-badge {
+  display: inline-block;
+  padding: 1px 7px;
+  border-radius: 3px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.citation-badge.cited {
+  background: var(--accent-tint);
+  border-color: #BDD2C9;
+  color: var(--accent);
+}
+
+.citation-badge.uncited {
+  background: #FAF5E8;
+  border-color: #DFCEA8;
+  color: #6B4E16;
+}
+
 .excerpt-label {
   display: flex;
   justify-content: space-between;
@@ -1317,6 +1345,11 @@ select:focus-visible,
   margin-bottom: 18px;
 }
 
+.coverage-panel.incomplete {
+  border-left-color: #B68A45;
+  background: #FCFBF8;
+}
+
 .coverage-header {
   display: flex;
   flex-wrap: wrap;
@@ -1442,47 +1475,94 @@ select:focus-visible,
   font-size: 0.81rem;
 }
 
-/* Online Analysis Mode & Progress Stepper */
-.mode-selector {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+/* Unified Analysis Progress Stepper & Report Dashboard Extras */
+.stacked-bar {
+  display: flex;
+  width: 100%;
+  height: 11px;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
 }
 
-.mode-card {
-  text-align: left;
-  background: var(--surface);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  padding: 12px 14px;
-  cursor: pointer;
+.match-dist-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
-.mode-card.active {
-  border-color: var(--accent);
-  background: var(--accent-tint);
+.ref-cov-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  font-size: 0.81rem;
+  color: var(--text-secondary);
 }
 
-.mode-card-title {
-  font-weight: 600;
-  font-size: 0.9rem;
+.ref-cov-legend > div {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ref-cov-legend strong {
   color: var(--text);
 }
 
-.mode-card-desc {
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-  margin-top: 3px;
+.page-heatmap-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
-.consent-box {
-  padding: 12px 14px;
-  background: #FAF8F2;
-  border: 1px solid #DFD4BC;
+.page-heatmap-tile {
+  min-width: 68px;
+  padding: 8px 10px;
+  border: 1px solid rgba(0, 0, 0, 0.1);
   border-radius: var(--radius);
-  margin-bottom: 16px;
-  font-size: 0.84rem;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.page-heatmap-tile:hover {
+  border-color: var(--text);
+}
+
+.page-tile-num {
+  font-size: 0.72rem;
+  font-weight: 600;
+  opacity: 0.85;
+}
+
+.page-tile-pct {
+  font-size: 0.82rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.semantic-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.semantic-card {
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.semantic-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
 }
 
 .progress-panel {

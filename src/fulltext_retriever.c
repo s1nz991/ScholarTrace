@@ -201,6 +201,131 @@ static size_t count_rough_words(const char *s, size_t len) {
     return words;
 }
 
+static void add_unique_url(char urls[][1024], size_t *cnt, size_t max_urls, const char *raw) {
+    if (!raw || !*raw || *cnt >= max_urls) return;
+    char norm[1024] = {0};
+    if (strncmp(raw, "https://", 8) == 0) {
+        snprintf(norm, sizeof(norm), "%s", raw);
+    } else if (strncmp(raw, "http://", 7) == 0) {
+        snprintf(norm, sizeof(norm), "https://%s", raw + 7);
+    } else {
+        return;
+    }
+    for (size_t i = 0; i < *cnt; i++) {
+        if (strcmp(urls[i], norm) == 0) return;
+    }
+    snprintf(urls[(*cnt)++], 1024, "%s", norm);
+}
+
+/* Extract a legal PDF link from an Open-Access institutional repository HTML landing page
+ * (e.g., DSpace / EPrints / Highwire / JMLR <meta name="citation_pdf_url" content="...">
+ * or <link rel="alternate" type="application/pdf" href="...">).
+ * Strictly NEVER bypasses paywalls or login walls; only reads public OA metadata tags.
+ */
+static bool extract_oa_pdf_link_from_html(
+    const char *html,
+    size_t html_len,
+    const char *base_url,
+    char *out_url,
+    size_t out_sz
+) {
+    if (!html || html_len < 32 || !out_url || out_sz == 0) return false;
+    out_url[0] = '\0';
+
+    /* Look for meta tag with citation_pdf_url (standard Google Scholar / DSpace / JMLR tag) */
+    const char *p = html;
+    const char *end = html + html_len;
+    while (p < end) {
+        const char *tag = strstr(p, "<meta");
+        if (!tag) tag = strstr(p, "<META");
+        if (!tag || tag >= end) break;
+        const char *close = strchr(tag, '>');
+        if (!close || close >= end) break;
+        size_t tlen = (size_t)(close - tag + 1);
+        if (tlen < 1024) {
+            char tbuf[1024];
+            memcpy(tbuf, tag, tlen);
+            tbuf[tlen] = '\0';
+            char lower[1024];
+            for (size_t i = 0; i <= tlen; i++) lower[i] = (char)tolower((unsigned char)tbuf[i]);
+            if (strstr(lower, "citation_pdf_url") != NULL || strstr(lower, "eprints.document_url") != NULL) {
+                const char *cp = strstr(lower, "content=");
+                if (cp) {
+                    size_t off = (size_t)(cp - lower) + 8;
+                    char quote = tbuf[off];
+                    if (quote == '"' || quote == '\'') {
+                        off++;
+                        const char *vs = tbuf + off;
+                        const char *ve = strchr(vs, quote);
+                        if (ve && ve > vs) {
+                            char raw_u[1024];
+                            size_t ulen = (size_t)(ve - vs);
+                            if (ulen >= sizeof(raw_u)) ulen = sizeof(raw_u) - 1;
+                            memcpy(raw_u, vs, ulen);
+                            raw_u[ulen] = '\0';
+                            if (strncmp(raw_u, "https://", 8) == 0) {
+                                snprintf(out_url, out_sz, "%s", raw_u);
+                                return true;
+                            } else if (strncmp(raw_u, "http://", 7) == 0) {
+                                snprintf(out_url, out_sz, "https://%s", raw_u + 7);
+                                return true;
+                            } else if (raw_u[0] == '/' && base_url) {
+                                const char *as = strstr(base_url, "://");
+                                const char *path = as ? strchr(as + 3, '/') : NULL;
+                                size_t olen = path ? (size_t)(path - base_url) : strlen(base_url);
+                                snprintf(out_url, out_sz, "%.*s%s", (int)olen, base_url, raw_u);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p = close + 1;
+    }
+
+    /* Fallback: look for direct DSpace /bitstream/.../.pdf or JMLR /papers/volume.../.pdf href */
+    p = html;
+    while (p < end) {
+        const char *href = strstr(p, "href=");
+        if (!href || href >= end) break;
+        href += 5;
+        char q = *href;
+        if (q != '"' && q != '\'') { p = href; continue; }
+        href++;
+        const char *hend = strchr(href, q);
+        if (!hend || hend >= end) break;
+        size_t ulen = (size_t)(hend - href);
+        if (ulen >= 6 && ulen < 900) {
+            char raw_u[1024];
+            memcpy(raw_u, href, ulen);
+            raw_u[ulen] = '\0';
+            /* Only accept explicit .pdf paths on open repository / JMLR / bitstream links */
+            if (strstr(raw_u, ".pdf") != NULL &&
+                (strstr(raw_u, "/bitstream/") != NULL || strstr(raw_u, "/download") != NULL ||
+                 strstr(raw_u, "/papers/") != NULL || strstr(raw_u, "/files/") != NULL ||
+                 strstr(raw_u, "/pdf/") != NULL)) {
+                if (strncmp(raw_u, "https://", 8) == 0) {
+                    snprintf(out_url, out_sz, "%s", raw_u);
+                    return true;
+                } else if (strncmp(raw_u, "http://", 7) == 0) {
+                    snprintf(out_url, out_sz, "https://%s", raw_u + 7);
+                    return true;
+                } else if (raw_u[0] == '/' && base_url) {
+                    const char *as = strstr(base_url, "://");
+                    const char *path = as ? strchr(as + 3, '/') : NULL;
+                    size_t olen = path ? (size_t)(path - base_url) : strlen(base_url);
+                    snprintf(out_url, out_sz, "%.*s%s", (int)olen, base_url, raw_u);
+                    return true;
+                }
+            }
+        }
+        p = hend + 1;
+    }
+
+    return false;
+}
+
 static void build_candidate_urls(
     StRepository *repo,
     const StDiscoveredPaper *cand,
@@ -209,59 +334,118 @@ static void build_candidate_urls(
     char urls[][1024],
     size_t *out_count,
     size_t max_urls,
+    char oa_landings[][1024],
+    size_t *out_landing_count,
+    size_t max_landings,
     char *out_license,
     size_t lic_sz
 ) {
     *out_count = 0;
+    if (out_landing_count) *out_landing_count = 0;
     if (out_license && lic_sz > 0) {
         snprintf(out_license, lic_sz, "%s", cand->license_info ? cand->license_info : "");
     }
 
     /* 1. Direct arXiv PDF (highly reliable legal OA source) */
-    if (cand->arxiv_id && cand->arxiv_id[0] && *out_count < max_urls) {
+    if (cand->arxiv_id && cand->arxiv_id[0]) {
         char clean_aid[64];
         char err[64];
         if (st_validate_arxiv_input(cand->arxiv_id, clean_aid, sizeof(clean_aid), err, sizeof(err)) == 0) {
-            snprintf(urls[(*out_count)++], 1024, "https://arxiv.org/pdf/%s.pdf", clean_aid);
+            char au[256];
+            snprintf(au, sizeof(au), "https://arxiv.org/pdf/%s.pdf", clean_aid);
+            add_unique_url(urls, out_count, max_urls, au);
         }
     }
 
     /* 2. Europe PMC official JATS fullTextXML (fast, structured, no pdftotext needed) */
-    if (cand->fulltext_xml_url && strncmp(cand->fulltext_xml_url, "https://", 8) == 0 && *out_count < max_urls) {
-        snprintf(urls[(*out_count)++], 1024, "%s", cand->fulltext_xml_url);
+    if (cand->fulltext_xml_url && cand->fulltext_xml_url[0]) {
+        add_unique_url(urls, out_count, max_urls, cand->fulltext_xml_url);
+    } else if (cand->pmcid && cand->pmcid[0]) {
+        char xurl[256];
+        snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", cand->pmcid);
+        add_unique_url(urls, out_count, max_urls, xurl);
     }
 
-    /* 3. Candidate's own verified HTTPS pdf_url */
-    if (cand->pdf_url && strncmp(cand->pdf_url, "https://", 8) == 0 && *out_count < max_urls) {
-        bool dup = false;
-        for (size_t i = 0; i < *out_count; i++) {
-            if (strcmp(urls[i], cand->pdf_url) == 0) dup = true;
-        }
-        if (!dup) {
-            snprintf(urls[(*out_count)++], 1024, "%s", cand->pdf_url);
+    /* 3. Candidate's own verified PDF URLs (primary + all OpenAlex/Unpaywall alternates) */
+    if (cand->pdf_url && cand->pdf_url[0]) {
+        add_unique_url(urls, out_count, max_urls, cand->pdf_url);
+    }
+    for (size_t i = 0; i < cand->alt_pdf_count && i < 8; i++) {
+        if (cand->alt_pdf_urls[i]) add_unique_url(urls, out_count, max_urls, cand->alt_pdf_urls[i]);
+    }
+    if (oa_landings && out_landing_count) {
+        for (size_t i = 0; i < cand->oa_landing_count && i < 4; i++) {
+            if (cand->oa_landing_urls[i]) {
+                add_unique_url(oa_landings, out_landing_count, max_landings, cand->oa_landing_urls[i]);
+            }
         }
     }
 
-    /* 4. Unpaywall DOI lookup (optional when email configured) */
+    /* 4. Unpaywall multi-location DOI lookup (when email configured) */
     if (allow_secondary_lookup && *out_count < max_urls && cand->doi && cand->doi[0]) {
-        char up_pdf[1024] = {0};
+        char up_pdfs[4][1024];
+        size_t up_pcnt = 0;
+        char up_lands[4][1024];
+        size_t up_lcnt = 0;
         char up_lic[128] = {0};
-        char up_oas[32] = {0};
-        if (st_unpaywall_lookup_doi(repo, cand->doi, cancel_flag,
-                                    up_pdf, sizeof(up_pdf), up_lic, sizeof(up_lic),
-                                    up_oas, sizeof(up_oas)) == 0 && up_pdf[0]) {
-            bool dup = false;
-            for (size_t i = 0; i < *out_count; i++) {
-                if (strcmp(urls[i], up_pdf) == 0) dup = true;
+        if (st_unpaywall_lookup_doi_multi(repo, cand->doi, cancel_flag,
+                                          up_pdfs, 4, &up_pcnt,
+                                          up_lands, 4, &up_lcnt,
+                                          up_lic, sizeof(up_lic)) == 0) {
+            for (size_t i = 0; i < up_pcnt; i++) add_unique_url(urls, out_count, max_urls, up_pdfs[i]);
+            if (oa_landings && out_landing_count) {
+                for (size_t i = 0; i < up_lcnt; i++) add_unique_url(oa_landings, out_landing_count, max_landings, up_lands[i]);
             }
-            if (!dup) snprintf(urls[(*out_count)++], 1024, "%s", up_pdf);
-            if (up_lic[0] && out_license && !out_license[0]) {
-                snprintf(out_license, lic_sz, "%s", up_lic);
-            }
+            if (up_lic[0] && out_license && !out_license[0]) snprintf(out_license, lic_sz, "%s", up_lic);
         }
     }
 
-    /* 5. If still no OA URL and DOI is present, query OpenAlex by DOI */
+    /* 5. Europe PMC DOI lookup (free, fast, recovers PMC JATS XML & OA PDFs for life-science/sensors papers) */
+    if (allow_secondary_lookup && *out_count < max_urls && cand->doi && cand->doi[0] &&
+        !cand->pmcid && !(cancel_flag && *cancel_flag)) {
+        StSearchRequest req;
+        memset(&req, 0, sizeof(req));
+        req.query = cand->doi;
+        req.field = "doi";
+        req.provider = "europe_pmc";
+        req.open_access_only = true;
+        req.page = 1;
+        req.per_page = 1;
+        req.timeout_sec = 8;
+        StSearchResponse sr;
+        if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
+            if (sr.count > 0) {
+                if (sr.papers[0].fulltext_xml_url) add_unique_url(urls, out_count, max_urls, sr.papers[0].fulltext_xml_url);
+                if (sr.papers[0].pdf_url) add_unique_url(urls, out_count, max_urls, sr.papers[0].pdf_url);
+            }
+            st_search_response_free(&sr);
+        }
+    }
+
+    /* 6. Semantic Scholar DOI lookup for legal openAccessPdf / arXiv / PMC (when direct PDF not yet found) */
+    if (allow_secondary_lookup && *out_count == 0 && cand->doi && cand->doi[0] && !(cancel_flag && *cancel_flag)) {
+        char s2_pdf[1024] = {0};
+        char s2_aid[64] = {0};
+        char s2_pmc[48] = {0};
+        if (st_semantic_scholar_lookup_doi(repo, cand->doi, cancel_flag,
+                                           s2_pdf, sizeof(s2_pdf),
+                                           s2_aid, sizeof(s2_aid),
+                                           s2_pmc, sizeof(s2_pmc)) == 0) {
+            if (s2_aid[0]) {
+                char au[256];
+                snprintf(au, sizeof(au), "https://arxiv.org/pdf/%s.pdf", s2_aid);
+                add_unique_url(urls, out_count, max_urls, au);
+            }
+            if (s2_pmc[0]) {
+                char xurl[256];
+                snprintf(xurl, sizeof(xurl), "https://www.ebi.ac.uk/europepmc/webservices/rest/%s/fullTextXML", s2_pmc);
+                add_unique_url(urls, out_count, max_urls, xurl);
+            }
+            if (s2_pdf[0]) add_unique_url(urls, out_count, max_urls, s2_pdf);
+        }
+    }
+
+    /* 7. OpenAlex DOI lookup if still no URLs (captures all locations + PMCID) */
     if (allow_secondary_lookup && *out_count == 0 && cand->doi && cand->doi[0] && !(cancel_flag && *cancel_flag)) {
         StSearchRequest req;
         memset(&req, 0, sizeof(req));
@@ -273,8 +457,19 @@ static void build_candidate_urls(
         req.timeout_sec = 10;
         StSearchResponse sr;
         if (st_academic_search(repo, &req, cancel_flag, &sr) == 0) {
-            if (sr.count > 0 && sr.papers[0].pdf_url && strncmp(sr.papers[0].pdf_url, "https://", 8) == 0) {
-                snprintf(urls[(*out_count)++], 1024, "%s", sr.papers[0].pdf_url);
+            if (sr.count > 0) {
+                if (sr.papers[0].fulltext_xml_url) add_unique_url(urls, out_count, max_urls, sr.papers[0].fulltext_xml_url);
+                if (sr.papers[0].pdf_url) add_unique_url(urls, out_count, max_urls, sr.papers[0].pdf_url);
+                for (size_t j = 0; j < sr.papers[0].alt_pdf_count && j < 8; j++) {
+                    if (sr.papers[0].alt_pdf_urls[j]) add_unique_url(urls, out_count, max_urls, sr.papers[0].alt_pdf_urls[j]);
+                }
+                if (oa_landings && out_landing_count) {
+                    for (size_t j = 0; j < sr.papers[0].oa_landing_count && j < 4; j++) {
+                        if (sr.papers[0].oa_landing_urls[j]) {
+                            add_unique_url(oa_landings, out_landing_count, max_landings, sr.papers[0].oa_landing_urls[j]);
+                        }
+                    }
+                }
                 if (sr.papers[0].license_info && out_license && !out_license[0]) {
                     snprintf(out_license, lic_sz, "%s", sr.papers[0].license_info);
                 }
@@ -346,26 +541,32 @@ int st_retrieve_and_index_paper_ex(
         }
     }
 
-    /* Step 3: Resolve legal open-access full-text URLs */
-    char urls[5][1024];
+    /* Step 3: Resolve legal open-access full-text URLs + OA repository landing pages */
+    char urls[12][1024];
     size_t url_cnt = 0;
+    char oa_landings[6][1024];
+    size_t oa_land_cnt = 0;
     char resolved_license[256] = {0};
     bool allow_secondary = (max_disk_mb_override <= 0); /* Skip extra API lookups in high-throughput bulk mode if URL already known */
-    build_candidate_urls(repo, candidate, allow_secondary, cancel_flag, urls, &url_cnt, 5, resolved_license, sizeof(resolved_license));
+    build_candidate_urls(repo, candidate, allow_secondary, cancel_flag,
+                         urls, &url_cnt, 12,
+                         oa_landings, &oa_land_cnt, 6,
+                         resolved_license, sizeof(resolved_license));
 
     bool has_inline_ft = (candidate->inline_full_text &&
                           count_rough_words(candidate->inline_full_text, strlen(candidate->inline_full_text)) >=
                               (min_word_count > 0 ? min_word_count : 150));
 
-    if (url_cnt == 0 && !has_inline_ft) {
+    if (url_cnt == 0 && oa_land_cnt == 0 && !has_inline_ft) {
         out_outcome->full_text_unavailable = true;
         set_outcome(out_outcome, "full_text_unavailable",
                     "No legally accessible open-access full-text URL is available for this paper.");
         return -1;
     }
 
-    /* Step 4: Download & validate format (PDF / JATS XML / plain text) */
+    /* Step 4: Download & validate format (PDF / JATS XML / plain text) with total per-paper budget */
     int dl_timeout = timeout_sec > 0 ? timeout_sec : cfg.per_request_timeout_sec;
+    double total_budget_ms = (double)(dl_timeout < 10 ? 12 : (dl_timeout + 6)) * 1000.0;
     StHttpResponse dl;
     memset(&dl, 0, sizeof(dl));
     const char *fmt = NULL;
@@ -377,8 +578,15 @@ int st_retrieve_and_index_paper_ex(
             set_outcome(out_outcome, "import_failed", "Download cancelled.");
             return -1;
         }
+        double elapsed_ms = now_ms() - t_start;
+        if (u > 0 && elapsed_ms >= total_budget_ms) break;
+        int req_to = dl_timeout;
+        int rem_s = (int)((total_budget_ms - elapsed_ms) / 1000.0);
+        if (rem_s < 3) rem_s = 3;
+        if (req_to > rem_s) req_to = rem_s;
+
         st_http_response_free(&dl);
-        int rc = st_http_get(urls[u], "download", NULL, cfg.max_download_bytes, dl_timeout, 1, cancel_flag, &dl);
+        int rc = st_http_get(urls[u], "download", NULL, cfg.max_download_bytes, req_to, 0, cancel_flag, &dl);
         if (dl.cancelled) {
             st_http_response_free(&dl);
             out_outcome->cancelled = true;
@@ -404,6 +612,57 @@ int st_retrieve_and_index_paper_ex(
         snprintf(last_err, sizeof(last_err),
                  "Remote URL returned non-extractable content (%s; likely landing page or access restriction).",
                  dl.content_type[0] ? dl.content_type : "non-PDF");
+    }
+
+    /* Step 4B: If direct PDF/XML failed, inspect explicitly Open-Access repository landing pages
+     * (e.g., DSpace/EPrints/hdl.handle.net/JMLR) for standard <meta name="citation_pdf_url"> tags.
+     * Strictly never bypasses paywalls; rejects any HTML response or non-PDF payload. */
+    if (!fmt && oa_land_cnt > 0 && allow_secondary && !(cancel_flag && *cancel_flag)) {
+        for (size_t li = 0; li < oa_land_cnt && !fmt; li++) {
+            if (cancel_flag && *cancel_flag) break;
+            if ((now_ms() - t_start) >= total_budget_ms) break;
+            /* Skip known closed-publisher DOI landing pages that don't expose open PDFs */
+            if (strstr(oa_landings[li], "ieeexplore.ieee.org") ||
+                strstr(oa_landings[li], "dl.acm.org") ||
+                strstr(oa_landings[li], "sciencedirect.com")) {
+                continue;
+            }
+            StHttpResponse lresp;
+            memset(&lresp, 0, sizeof(lresp));
+            int lrc = st_http_get(oa_landings[li], "download", NULL, 2U * 1024U * 1024U,
+                                  dl_timeout < 12 ? dl_timeout : 12, 0, cancel_flag, &lresp);
+            if (lrc == 0 && lresp.body && lresp.body_len > 0) {
+                /* Some OA landing URLs redirect straight to a PDF */
+                const char *lfmt = st_detect_valid_fulltext_format(lresp.body, lresp.body_len, lresp.content_type);
+                if (lfmt) {
+                    st_http_response_free(&dl);
+                    dl = lresp;
+                    memset(&lresp, 0, sizeof(lresp));
+                    fmt = lfmt;
+                    snprintf(out_outcome->resolved_pdf_url, sizeof(out_outcome->resolved_pdf_url), "%s",
+                             dl.final_url[0] ? dl.final_url : oa_landings[li]);
+                    break;
+                }
+                char disc_pdf[1024] = {0};
+                if (extract_oa_pdf_link_from_html((const char *)lresp.body, lresp.body_len,
+                                                  lresp.final_url[0] ? lresp.final_url : oa_landings[li],
+                                                  disc_pdf, sizeof(disc_pdf))) {
+                    st_http_response_free(&lresp);
+                    st_http_response_free(&dl);
+                    int drc = st_http_get(disc_pdf, "download", NULL, cfg.max_download_bytes, dl_timeout, 0, cancel_flag, &dl);
+                    if (drc == 0 && dl.body && dl.body_len > 0) {
+                        fmt = st_detect_valid_fulltext_format(dl.body, dl.body_len, dl.content_type);
+                        if (fmt) {
+                            snprintf(out_outcome->resolved_pdf_url, sizeof(out_outcome->resolved_pdf_url), "%s",
+                                     dl.final_url[0] ? dl.final_url : disc_pdf);
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
+            st_http_response_free(&lresp);
+        }
     }
 
     out_outcome->retrieve_ms = now_ms() - t_start;

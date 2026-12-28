@@ -512,8 +512,13 @@ static void parse_headers_file(
 }
 
 static void resolve_redirect_url(const char *base_url, const char *location, char *out_url, size_t out_sz) {
-    if (strncmp(location, "https://", 8) == 0 || strncmp(location, "http://", 7) == 0) {
+    if (strncmp(location, "https://", 8) == 0) {
         snprintf(out_url, out_sz, "%s", location);
+        return;
+    }
+    if (strncmp(location, "http://", 7) == 0) {
+        /* Safely upgrade http:// redirects from DOI/handle resolvers to https:// */
+        snprintf(out_url, out_sz, "https://%s", location + 7);
         return;
     }
     /* Extract scheme + host from base_url */
@@ -800,7 +805,11 @@ int st_http_get(
 
             int rc = run_curl_single_hop(
                 current_url, user_agent,
-                (hop == 0) ? extra_header : NULL,
+                (hop == 0 && extra_header && *extra_header)
+                    ? extra_header
+                    : ((provider_key && strcmp(provider_key, "download") == 0)
+                           ? "Accept: application/pdf, application/xml, text/html;q=0.8, */*;q=0.5"
+                           : NULL),
                 max_bytes > 0 ? max_bytes : (5U * 1024U * 1024U),
                 hop_timeout, cancel_flag,
                 &status, ct, sizeof(ct), location, sizeof(location), &ra,

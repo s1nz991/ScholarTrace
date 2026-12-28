@@ -111,27 +111,50 @@ static int find_page_for_offset(size_t offset, const StPageSpan *spans, size_t c
     return spans[count - 1].page_number;
 }
 
-static bool is_bib_heading_line(const char *line, size_t len) {
-    /* Trim leading spaces/tabs and optional section number like "7." or "IV." */
+static bool is_roman_numeral_prefix(const char *s, size_t len) {
+    if (len == 0 || len > 6) return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = (char)toupper((unsigned char)s[i]);
+        if (c != 'I' && c != 'V' && c != 'X' && c != 'L') return false;
+    }
+    return true;
+}
+
+static size_t skip_section_prefix(const char *line, size_t len) {
     size_t i = 0;
     while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
     size_t num_start = i;
     while (i < len && (isdigit((unsigned char)line[i]) || line[i] == '.')) i++;
     if (i > num_start && i < len && (line[i] == ' ' || line[i] == '\t')) {
         while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
-    } else {
-        i = num_start;
+        return i;
     }
+    /* Also allow Roman numerals like "VI. REFERENCES" or "VII REFERENCES" */
+    i = num_start;
+    while (i < len && isalpha((unsigned char)line[i])) i++;
+    size_t rlen = i - num_start;
+    if (rlen > 0 && is_roman_numeral_prefix(line + num_start, rlen)) {
+        if (i < len && line[i] == '.') i++;
+        if (i < len && (line[i] == ' ' || line[i] == '\t')) {
+            while (i < len && (line[i] == ' ' || line[i] == '\t')) i++;
+            return i;
+        }
+    }
+    return num_start;
+}
 
+static bool is_bib_heading_line(const char *line, size_t len) {
+    size_t i = skip_section_prefix(line, len);
     size_t end = len;
-    while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' || line[end - 1] == ':')) {
+    while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' ||
+                       line[end - 1] == ':' || line[end - 1] == '\r')) {
         end--;
     }
 
     size_t word_len = end - i;
-    if (word_len < 10 || word_len > 24) return false;
+    if (word_len < 10 || word_len > 28) return false;
 
-    char lower[32];
+    char lower[36];
     size_t out = 0;
     bool prev_space = false;
     for (size_t k = i; k < end && out < sizeof(lower) - 1; k++) {
@@ -151,14 +174,56 @@ static bool is_bib_heading_line(const char *line, size_t len) {
     return strcmp(lower, "references") == 0 ||
            strcmp(lower, "bibliography") == 0 ||
            strcmp(lower, "works cited") == 0 ||
-           strcmp(lower, "literature cited") == 0;
+           strcmp(lower, "literature cited") == 0 ||
+           strcmp(lower, "references and notes") == 0;
 }
 
-static bool detect_bibliography_offset(const char *text, size_t len, size_t *out_offset) {
+static bool is_appendix_heading_line(const char *line, size_t len) {
+    size_t i = skip_section_prefix(line, len);
+    size_t end = len;
+    while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' ||
+                       line[end - 1] == ':' || line[end - 1] == '\r')) {
+        end--;
+    }
+    size_t word_len = end - i;
+    if (word_len < 5 || word_len > 64) return false;
+
+    char lower[72];
+    size_t out = 0;
+    bool prev_space = false;
+    for (size_t k = i; k < end && out < sizeof(lower) - 1; k++) {
+        unsigned char c = (unsigned char)line[k];
+        if (c == ' ' || c == '\t') {
+            if (!prev_space) {
+                lower[out++] = ' ';
+                prev_space = true;
+            }
+        } else {
+            lower[out++] = (char)tolower(c);
+            prev_space = false;
+        }
+    }
+    lower[out] = '\0';
+
+    return strcmp(lower, "appendix") == 0 ||
+           strncmp(lower, "appendix ", 9) == 0 ||
+           strncmp(lower, "appendix:", 9) == 0 ||
+           strcmp(lower, "appendices") == 0 ||
+           strcmp(lower, "supplementary material") == 0 ||
+           strcmp(lower, "supplementary materials") == 0 ||
+           strcmp(lower, "supplementary information") == 0 ||
+           strncmp(lower, "annex ", 6) == 0 ||
+           strcmp(lower, "annex") == 0;
+}
+
+bool st_detect_bibliography_span(const char *text, size_t len, size_t *out_start, size_t *out_end) {
+    if (out_start) *out_start = 0;
+    if (out_end) *out_end = 0;
     if (!text || len == 0) return false;
-    size_t min_pos = (len * 35) / 100;
+    size_t min_pos = (len * 10) / 100;
+    if (min_pos < 40 && len > 80) min_pos = 40;
     bool found = false;
-    size_t best_offset = 0;
+    size_t best_start = 0;
 
     size_t line_start = 0;
     while (line_start < len) {
@@ -166,14 +231,32 @@ static bool detect_bibliography_offset(const char *text, size_t len, size_t *out
         while (line_end < len && text[line_end] != '\n') line_end++;
         if (line_start >= min_pos && is_bib_heading_line(text + line_start, line_end - line_start)) {
             found = true;
-            best_offset = line_start;
+            best_start = line_start;
         }
         line_start = (line_end < len) ? (line_end + 1) : len;
     }
-    if (found) {
-        *out_offset = best_offset;
+    if (!found) return false;
+
+    /* Preserve any Appendix / Supplementary section appearing AFTER the bibliography */
+    size_t bib_end = len;
+    line_start = best_start;
+    /* Advance past the bibliography heading line */
+    while (line_start < len && text[line_start] != '\n') line_start++;
+    if (line_start < len) line_start++;
+
+    while (line_start < len) {
+        size_t line_end = line_start;
+        while (line_end < len && text[line_end] != '\n') line_end++;
+        if (is_appendix_heading_line(text + line_start, line_end - line_start)) {
+            bib_end = line_start;
+            break;
+        }
+        line_start = (line_end < len) ? (line_end + 1) : len;
     }
-    return found;
+
+    if (out_start) *out_start = best_start;
+    if (out_end) *out_end = bib_end;
+    return true;
 }
 
 static size_t match_open_quote(const unsigned char *p, size_t rem) {
@@ -304,8 +387,8 @@ int st_tokenize_canonical(
         out_doc->page_count = 1;
     }
 
-    size_t bib_offset = 0;
-    bool has_bib = exclude_bibliography && detect_bibliography_offset(full_text, full_text_len, &bib_offset);
+    size_t bib_start = 0, bib_end = 0;
+    bool has_bib = exclude_bibliography && st_detect_bibliography_span(full_text, full_text_len, &bib_start, &bib_end);
 
     StCharSpan *quote_spans = NULL;
     size_t quote_count = 0;
@@ -412,7 +495,7 @@ int st_tokenize_canonical(
 
         bool eligible = true;
         StExclusionReason reason = ST_EXCLUSION_NONE;
-        if (has_bib && tok_start >= bib_offset) {
+        if (has_bib && tok_start >= bib_start && tok_start < bib_end) {
             eligible = false;
             reason = ST_EXCLUSION_BIBLIOGRAPHY;
             out_doc->excluded_bib_count++;

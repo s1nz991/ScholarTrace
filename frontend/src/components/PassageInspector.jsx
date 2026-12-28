@@ -23,7 +23,7 @@ export default function PassageInspector({
         </div>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', margin: 0 }}>
           Select a highlighted passage in the document or choose a source below to compare the
-          submitted text with the matching reference excerpt.
+          submitted text side-by-side with the matching reference excerpt.
         </p>
       </div>
     );
@@ -33,6 +33,7 @@ export default function PassageInspector({
     matchingPassages.find((p) => p.passage_id === activePassageId) || matchingPassages[0];
   const color = getSourceColor(activePassage.color_index);
   const isExact = activePassage.match_type === 'exact';
+  const isCited = activePassage.citation_status === 'cited';
 
   return (
     <div className="inspector-panel" data-testid="passage-inspector">
@@ -40,12 +41,22 @@ export default function PassageInspector({
         <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
           Passage comparison
         </h3>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span className="inspector-type">
             {isExact
               ? 'Exact match'
               : `Modified (${Math.round((activePassage.alignment_ratio || 0) * 100)}% aligned)`}
           </span>
+          {activePassage.citation_status && (
+            <span
+              className={`citation-badge ${isCited ? 'cited' : 'uncited'}`}
+              data-testid="passage-citation-badge"
+            >
+              {isCited
+                ? `Cited${activePassage.citation_marker ? ` (${activePassage.citation_marker})` : ''}`
+                : 'Uncited'}
+            </span>
+          )}
           {onClearSelection && (
             <button
               type="button"
@@ -94,10 +105,7 @@ export default function PassageInspector({
       )}
 
       {/* Source Metadata */}
-      <div
-        className="inspector-source-meta"
-        style={{ borderLeftColor: color.dot }}
-      >
+      <div className="inspector-source-meta" style={{ borderLeftColor: color.dot }}>
         <div style={{ fontWeight: 600, fontSize: '0.88rem', lineHeight: 1.35 }}>
           [{activePassage.source_rank}] {activePassage.paper_title}
         </div>
@@ -126,8 +134,8 @@ export default function PassageInspector({
         </div>
       </div>
 
-      {/* Submitted vs Reference Excerpts */}
-      <div className="excerpt-stack">
+      {/* Side-by-side Submitted vs Reference Excerpts */}
+      <div className="excerpt-compare-grid">
         <div>
           <div className="excerpt-label">
             <span>Submitted passage</span>

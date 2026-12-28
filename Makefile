@@ -30,8 +30,10 @@ SERVICE_SRCS = \
 	src/doc_parser.c \
 	src/http_client.c \
 	src/repository.c \
+	src/reference_extractor.c \
 	src/academic_search.c \
 	src/fulltext_retriever.c \
+	src/hybrid_engine.c \
 	src/online_analysis.c \
 	src/bulk_importer.c \
 	src/report.c \

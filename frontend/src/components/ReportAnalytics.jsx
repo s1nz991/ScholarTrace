@@ -7,6 +7,14 @@ const DONUT_COLORS = {
   unmatched: '#E3E6E4',
 };
 
+const REF_COLORS = {
+  local: '#243E35',
+  retrieved: '#518771',
+  paywalled: '#B68A45',
+  failed: '#B42318',
+  unresolved: '#9AA3A0',
+};
+
 function getHeatmapColor(percent) {
   if (percent <= 0) return '#F1F3F2';
   if (percent < 20) return '#D3E3DC';
@@ -74,6 +82,7 @@ function deriveFallbackAnalytics(report) {
           ? 'Multiple sources match overlapping passages in this document. Individual source percentages are NOT additive.'
           : 'No overlapping passages were detected across different matching sources in this report.',
     },
+    page_heatmap: [],
     heatmap_segments: [],
     paragraphs: [],
     document_analytics: {
@@ -109,16 +118,52 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
   const dist = analytics.similarity_distribution || {};
   const srcContrib = analytics.source_contributions || { sources: [] };
   const sources = srcContrib.sources || [];
+  const pageHeatmap = analytics.page_heatmap || [];
   const heatmap = analytics.heatmap_segments || [];
   const paragraphs = analytics.paragraphs || [];
   const docStats = analytics.document_analytics || {};
+  const rawRefsCov = report?.references_coverage || null;
+  const refsCov = rawRefsCov
+    ? {
+        total: Number(rawRefsCov.total_references ?? rawRefsCov.total_extracted ?? 0),
+        local: Number(rawRefsCov.indexed_local_count ?? rawRefsCov.matched_local_count ?? 0),
+        retrieved: Number(rawRefsCov.retrieved_full_text_count ?? 0),
+        accessible: Number(rawRefsCov.accessible_total_count ?? rawRefsCov.full_text_available_count ?? 0),
+        paywalled: Number(rawRefsCov.metadata_only_paywalled_count ?? 0),
+        failed: Number(rawRefsCov.retrieval_failed_count ?? 0),
+        unresolved: Number(rawRefsCov.unresolved_count ?? 0),
+        coverage_percent: Number(rawRefsCov.coverage_percent ?? 0),
+        coverage_note: rawRefsCov.coverage_note || '',
+      }
+    : null;
+  const semReview = report?.semantic_review || null;
+  const semMatches = report?.semantic_matches || [];
+
+  const matchDist = useMemo(() => {
+    if (analytics.match_type_distribution) {
+      return analytics.match_type_distribution;
+    }
+    const passages = report?.passages || [];
+    const exactP = passages.filter((p) => p.match_type === 'exact').length;
+    const modP = passages.length - exactP;
+    const citedP = passages.filter((p) => p.citation_status === 'cited').length;
+    const uncitedP = passages.length - citedP;
+    return {
+      exact_passages: exactP,
+      modified_passages: modP,
+      cited_passages: citedP,
+      uncited_passages: uncitedP,
+      exact_words: Number(dist.exact_tokens || 0),
+      modified_words: Number(dist.modified_tokens || 0),
+    };
+  }, [analytics, report, dist]);
 
   const exactPct = Number(dist.exact_percent || 0);
   const modPct = Number(dist.modified_percent || 0);
   const unmPct = Number(dist.unmatched_percent || 0);
   const totalPct = Number(dist.total_percent || 0);
 
-  // SVG Donut math (circumference = 2 * pi * r)
+  // SVG Donut math
   const radius = 58;
   const circumference = 2 * Math.PI * radius;
   const exactDash = (exactPct / 100) * circumference;
@@ -143,15 +188,28 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
   const hoveredSeg =
     activeSegIdx != null && heatmap[activeSegIdx] ? heatmap[activeSegIdx] : null;
 
+  const totalMatchPassages =
+    Number(matchDist.exact_passages || 0) + Number(matchDist.modified_passages || 0);
+  const totalMatchWords =
+    Number(matchDist.exact_words || 0) + Number(matchDist.modified_words || 0);
+  const exactPassageShare =
+    totalMatchPassages > 0 ? (matchDist.exact_passages / totalMatchPassages) * 100 : 0;
+  const modPassageShare =
+    totalMatchPassages > 0 ? (matchDist.modified_passages / totalMatchPassages) * 100 : 0;
+  const citedPassageShare =
+    totalMatchPassages > 0 ? (matchDist.cited_passages / totalMatchPassages) * 100 : 0;
+  const uncitedPassageShare =
+    totalMatchPassages > 0 ? (matchDist.uncited_passages / totalMatchPassages) * 100 : 0;
+
   return (
     <div className="analytics-stack" data-testid="report-analytics-view">
-      {/* Row 1: Similarity Distribution (Donut) + Source Contribution (Horizontal Bar) */}
+      {/* Row 1: Similarity Breakdown Donut + Source Contribution Bar Chart */}
       <div className="analytics-grid-2">
-        {/* A. Similarity Distribution */}
+        {/* 1. Similarity Breakdown Chart */}
         <section className="panel" aria-labelledby="dist-heading">
           <div className="section-header">
             <h2 id="dist-heading" className="section-heading">
-              Similarity distribution
+              Similarity breakdown
             </h2>
             <button
               type="button"
@@ -170,9 +228,9 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 width="160"
                 height="160"
                 role="img"
-                aria-label={`Similarity distribution: ${exactPct.toFixed(2)}% exact matching, ${modPct.toFixed(2)}% modified matching, ${unmPct.toFixed(2)}% unmatched content.`}
+                aria-label={`Similarity breakdown: ${exactPct.toFixed(2)}% exact matching, ${modPct.toFixed(2)}% modified matching, ${unmPct.toFixed(2)}% unmatched content.`}
               >
-                <title>Similarity Distribution Donut Chart</title>
+                <title>Similarity Breakdown Donut Chart</title>
                 <circle
                   cx="80"
                   cy="80"
@@ -183,7 +241,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 />
                 {dist.eligible_tokens > 0 && (
                   <>
-                    {/* Unmatched arc */}
                     <circle
                       cx="80"
                       cy="80"
@@ -195,7 +252,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                       strokeDashoffset={-(exactDash + modDash)}
                       transform="rotate(-90 80 80)"
                     />
-                    {/* Modified arc */}
                     {modPct > 0 && (
                       <circle
                         cx="80"
@@ -209,7 +265,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                         transform="rotate(-90 80 80)"
                       />
                     )}
-                    {/* Exact arc */}
                     {exactPct > 0 && (
                       <circle
                         cx="80"
@@ -239,7 +294,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                   textAnchor="middle"
                   style={{ fontSize: '10.5px', fill: '#666666' }}
                 >
-                  matched
+                  textual
                 </text>
               </svg>
             </div>
@@ -288,7 +343,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
               </div>
 
               <div className="legend-total">
-                <span>Mutually exclusive total</span>
+                <span>Mutually exclusive textual total</span>
                 <strong>{totalPct.toFixed(2)}%</strong>
               </div>
             </div>
@@ -331,7 +386,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
           )}
         </section>
 
-        {/* B. Source Contribution Horizontal Bar Chart */}
+        {/* 2. Source Contribution Horizontal Bar Chart */}
         <section className="panel" aria-labelledby="source-contrib-heading">
           <div className="section-header">
             <h2 id="source-contrib-heading" className="section-heading">
@@ -460,16 +515,218 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
         </section>
       </div>
 
-      {/* C. Document Similarity Heatmap */}
+      {/* Row 2: Exact vs Modified Match Distribution + Reference Retrieval Coverage Chart */}
+      <div className="analytics-grid-2">
+        {/* 3. Exact vs Modified Match Distribution */}
+        <section className="panel" aria-labelledby="match-dist-heading" data-testid="match-distribution-chart">
+          <div className="section-header">
+            <h2 id="match-dist-heading" className="section-heading">
+              Exact vs. modified match distribution
+            </h2>
+          </div>
+
+          {totalMatchPassages === 0 ? (
+            <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.88rem' }}>
+              No lexical exact or modified passages detected in this document.
+            </p>
+          ) : (
+            <div className="match-dist-bars">
+              <div>
+                <div className="hbar-label-row">
+                  <span>Exact vs. modified passages ({totalMatchPassages} total)</span>
+                  <span className="hbar-meta">
+                    {matchDist.exact_passages} exact · {matchDist.modified_passages} modified
+                  </span>
+                </div>
+                <div className="stacked-bar" role="img" aria-label="Exact versus modified passage ratio">
+                  {exactPassageShare > 0 && (
+                    <div
+                      style={{
+                        width: `${exactPassageShare}%`,
+                        background: DONUT_COLORS.exact,
+                      }}
+                      title={`Exact: ${matchDist.exact_passages} passages`}
+                    />
+                  )}
+                  {modPassageShare > 0 && (
+                    <div
+                      style={{
+                        width: `${modPassageShare}%`,
+                        background: DONUT_COLORS.modified,
+                      }}
+                      title={`Modified: ${matchDist.modified_passages} passages`}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="hbar-label-row">
+                  <span>Exact vs. modified matched words ({totalMatchWords.toLocaleString()} total)</span>
+                  <span className="hbar-meta">
+                    {Number(matchDist.exact_words || 0).toLocaleString()} exact ·{' '}
+                    {Number(matchDist.modified_words || 0).toLocaleString()} modified
+                  </span>
+                </div>
+                <div className="stacked-bar">
+                  {totalMatchWords > 0 && matchDist.exact_words > 0 && (
+                    <div
+                      style={{
+                        width: `${(matchDist.exact_words / totalMatchWords) * 100}%`,
+                        background: DONUT_COLORS.exact,
+                      }}
+                    />
+                  )}
+                  {totalMatchWords > 0 && matchDist.modified_words > 0 && (
+                    <div
+                      style={{
+                        width: `${(matchDist.modified_words / totalMatchWords) * 100}%`,
+                        background: DONUT_COLORS.modified,
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="hbar-label-row">
+                  <span>Citation attribution across matched passages</span>
+                  <span className="hbar-meta">
+                    {matchDist.cited_passages} cited · {matchDist.uncited_passages} uncited
+                  </span>
+                </div>
+                <div className="stacked-bar">
+                  {citedPassageShare > 0 && (
+                    <div
+                      style={{ width: `${citedPassageShare}%`, background: '#518771' }}
+                      title={`Cited: ${matchDist.cited_passages}`}
+                    />
+                  )}
+                  {uncitedPassageShare > 0 && (
+                    <div
+                      style={{ width: `${uncitedPassageShare}%`, background: '#B42318' }}
+                      title={`Uncited: ${matchDist.uncited_passages}`}
+                    />
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* 4. Reference Retrieval Coverage Chart */}
+        <section className="panel" aria-labelledby="ref-cov-heading" data-testid="reference-coverage-chart">
+          <div className="section-header">
+            <h2 id="ref-cov-heading" className="section-heading">
+              Reference retrieval coverage
+            </h2>
+            {refsCov && refsCov.total > 0 && (
+              <span className="hbar-meta">
+                <strong>{refsCov.coverage_percent.toFixed(1)}%</strong> full-text
+              </span>
+            )}
+          </div>
+
+          {!refsCov || refsCov.total === 0 ? (
+            <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.88rem' }}>
+              No structured bibliography entries were detected in this submission.
+            </p>
+          ) : (
+            <div>
+              <div
+                className="stacked-bar"
+                style={{ height: 16, marginBottom: 14 }}
+                role="img"
+                aria-label={`Reference coverage: ${refsCov.accessible} of ${refsCov.total} full text retrieved`}
+              >
+                {refsCov.local > 0 && (
+                  <div
+                    style={{
+                      width: `${(refsCov.local / refsCov.total) * 100}%`,
+                      background: REF_COLORS.local,
+                    }}
+                    title={`Local repository: ${refsCov.local}`}
+                  />
+                )}
+                {refsCov.retrieved > 0 && (
+                  <div
+                    style={{
+                      width: `${(refsCov.retrieved / refsCov.total) * 100}%`,
+                      background: REF_COLORS.retrieved,
+                    }}
+                    title={`Retrieved OA full text: ${refsCov.retrieved}`}
+                  />
+                )}
+                {refsCov.paywalled > 0 && (
+                  <div
+                    style={{
+                      width: `${(refsCov.paywalled / refsCov.total) * 100}%`,
+                      background: REF_COLORS.paywalled,
+                    }}
+                    title={`Paywalled / metadata only: ${refsCov.paywalled}`}
+                  />
+                )}
+                {refsCov.failed > 0 && (
+                  <div
+                    style={{
+                      width: `${(refsCov.failed / refsCov.total) * 100}%`,
+                      background: REF_COLORS.failed,
+                    }}
+                    title={`Retrieval failed: ${refsCov.failed}`}
+                  />
+                )}
+                {refsCov.unresolved > 0 && (
+                  <div
+                    style={{
+                      width: `${(refsCov.unresolved / refsCov.total) * 100}%`,
+                      background: REF_COLORS.unresolved,
+                    }}
+                    title={`Unresolved: ${refsCov.unresolved}`}
+                  />
+                )}
+              </div>
+
+              <div className="ref-cov-legend">
+                <div>
+                  <span className="legend-dot" style={{ background: REF_COLORS.local }} />
+                  Indexed locally: <strong>{refsCov.local}</strong>
+                </div>
+                <div>
+                  <span className="legend-dot" style={{ background: REF_COLORS.retrieved }} />
+                  Retrieved full text: <strong>{refsCov.retrieved}</strong>
+                </div>
+                <div>
+                  <span className="legend-dot" style={{ background: REF_COLORS.paywalled }} />
+                  Paywalled / metadata only:{' '}
+                  <strong>{refsCov.paywalled}</strong>
+                </div>
+                <div>
+                  <span className="legend-dot" style={{ background: REF_COLORS.failed }} />
+                  Retrieval failed: <strong>{refsCov.failed}</strong>
+                </div>
+                <div>
+                  <span className="legend-dot" style={{ background: REF_COLORS.unresolved }} />
+                  Unresolved: <strong>{refsCov.unresolved}</strong>
+                </div>
+              </div>
+
+              {refsCov.coverage_note && (
+                <p className="analytics-note">{refsCov.coverage_note}</p>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+
+      {/* 5. Page-Wise Similarity Heatmap + Positional Segment Heatmap */}
       <section className="panel" aria-labelledby="heatmap-heading">
         <div className="section-header">
           <div>
             <h2 id="heatmap-heading" className="section-heading">
-              Document similarity heatmap
+              Page-wise &amp; positional similarity heatmap
             </h2>
             <p className="analytics-sub">
-              Positional segments across the submitted document. Select any segment to jump to that
-              passage in the Detailed report.
+              Click any page or positional segment to inspect matching passages in the Detailed report.
             </p>
           </div>
           {heatmap.length > 0 && (
@@ -483,6 +740,41 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
             </button>
           )}
         </div>
+
+        {pageHeatmap.length > 0 && (
+          <div style={{ marginBottom: 16 }} data-testid="page-heatmap-grid">
+            <div className="form-label" style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
+              Page-wise similarity ({pageHeatmap.length}{' '}
+              {pageHeatmap.length === 1 ? 'page' : 'pages'})
+            </div>
+            <div className="page-heatmap-grid">
+              {pageHeatmap.map((pg) => {
+                const pct = Number(pg.similarity_percent || 0);
+                return (
+                  <button
+                    key={pg.page}
+                    type="button"
+                    className="page-heatmap-tile"
+                    style={{
+                      backgroundColor: getHeatmapColor(pct),
+                      color: getHeatmapTextColor(pct),
+                    }}
+                    title={`Page ${pg.page}: ${pct.toFixed(1)}% (${pg.matched_words}/${pg.eligible_words} eligible words)`}
+                    onClick={() =>
+                      onJumpToPassage?.({
+                        passageId: pg.primary_passage_id,
+                        charStart: pg.char_start,
+                      })
+                    }
+                  >
+                    <span className="page-tile-num">p. {pg.page}</span>
+                    <span className="page-tile-pct">{pct.toFixed(1)}%</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {heatmap.length === 0 ? (
           <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.88rem' }}>
@@ -603,7 +895,139 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
         )}
       </section>
 
-      {/* D. Paragraph-Level Analysis (Bar Chart + Table) */}
+      {/* 6. Semantic Passage Review Panel */}
+      <section className="panel" aria-labelledby="sem-review-heading" data-testid="analytics-semantic-review">
+        <div className="section-header">
+          <div>
+            <h2 id="sem-review-heading" className="section-heading">
+              Semantic passage review (separate from textual similarity)
+            </h2>
+            <p className="analytics-sub">
+              Embedding-based paraphrase and semantic relatedness signals for reviewer inspection.
+            </p>
+          </div>
+          {semReview?.embedding_backend && (
+            <span className="status-badge">{semReview.embedding_backend}</span>
+          )}
+        </div>
+
+        {!semReview ? (
+          <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.88rem' }}>
+            Semantic review was not run for this report.
+          </p>
+        ) : (
+          <>
+            <div className="kpi-grid" style={{ marginBottom: 14 }}>
+              <div className="kpi-card">
+                <div className="kpi-label">Semantic review share</div>
+                <div className="kpi-value">
+                  {Number(semReview.semantic_similarity_percent || 0).toFixed(1)}%
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Paraphrase candidates</div>
+                <div className="kpi-value">{semReview.paraphrase_candidate_count ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Semantically related</div>
+                <div className="kpi-value">{semReview.semantic_related_count ?? 0}</div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Max cosine similarity</div>
+                <div className="kpi-value">
+                  {Number(semReview.max_cosine_similarity || 0).toFixed(2)}
+                </div>
+              </div>
+              <div className="kpi-card">
+                <div className="kpi-label">Candidate papers checked</div>
+                <div className="kpi-value">{semReview.candidate_papers_checked ?? 0}</div>
+              </div>
+            </div>
+
+            {semMatches.length === 0 ? (
+              <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.86rem' }}>
+                No semantic paraphrase candidates exceeded the review threshold across the compared
+                papers.
+              </p>
+            ) : (
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Type</th>
+                      <th className="col-num">Cosine</th>
+                      <th>Citation</th>
+                      <th>Submitted excerpt</th>
+                      <th>Source paper</th>
+                      <th className="col-action" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {semMatches.map((sm) => (
+                      <tr key={sm.semantic_id}>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <span
+                            className={`status-badge ${
+                              sm.category === 'paraphrase_candidate' ? 'busy' : 'available'
+                            }`}
+                          >
+                            {sm.category === 'paraphrase_candidate'
+                              ? 'Paraphrase'
+                              : 'Semantic'}
+                          </span>
+                        </td>
+                        <td className="col-num" style={{ fontWeight: 600 }}>
+                          {Number(sm.cosine_similarity || 0).toFixed(2)}
+                        </td>
+                        <td>
+                          <span
+                            className={`citation-badge ${
+                              sm.citation_status === 'cited' ? 'cited' : 'uncited'
+                            }`}
+                          >
+                            {sm.citation_status === 'cited' ? 'Cited' : 'Uncited'}
+                          </span>
+                        </td>
+                        <td style={{ fontSize: '0.82rem', maxWidth: 320 }}>
+                          {(sm.query_excerpt || '').slice(0, 140)}
+                          {(sm.query_excerpt || '').length > 140 ? '…' : ''}
+                        </td>
+                        <td style={{ fontSize: '0.82rem' }}>
+                          <div style={{ fontWeight: 500 }}>{sm.paper_title}</div>
+                          <div style={{ color: 'var(--text-secondary)', fontSize: '0.76rem' }}>
+                            p. {sm.source_page_start || 1}
+                            {sm.year ? ` · ${sm.year}` : ''}
+                          </div>
+                        </td>
+                        <td className="col-action">
+                          <button
+                            type="button"
+                            className="link-btn"
+                            style={{ fontSize: '0.8rem' }}
+                            onClick={() =>
+                              onJumpToPassage?.({
+                                charStart: sm.query_char_start,
+                              })
+                            }
+                          >
+                            Locate
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {semReview.review_note && (
+              <p className="analytics-note">{semReview.review_note}</p>
+            )}
+          </>
+        )}
+      </section>
+
+      {/* Paragraph-Level Analysis */}
       <section className="panel" aria-labelledby="para-heading">
         <div className="section-header">
           <div>
@@ -623,7 +1047,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
           </p>
         ) : (
           <>
-            {/* Compact accessible SVG bar chart */}
             <div className="para-chart-scroll">
               <svg
                 width={Math.max(460, paragraphs.length * 44)}
@@ -757,7 +1180,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
         )}
       </section>
 
-      {/* E. Document Content Analytics */}
+      {/* Document Content Analytics */}
       <section className="panel" aria-labelledby="doc-analytics-heading">
         <div className="section-header">
           <h2 id="doc-analytics-heading" className="section-heading">
@@ -829,7 +1252,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
           </div>
         </div>
 
-        {/* Longest Verified Matching Passage */}
         <div className="longest-passage-box">
           <div className="section-header" style={{ marginBottom: 6 }}>
             <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
@@ -856,7 +1278,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 <strong>{docStats.longest_verified_passage.matched_words} matched words</strong> ·{' '}
                 {docStats.longest_verified_passage.match_type === 'exact'
                   ? 'Exact match'
-                  : 'Modified match (LCS)'}{' '}
+                  : 'Modified match'}{' '}
                 · {docStats.longest_verified_passage.paper_title} (p.{' '}
                 {docStats.longest_verified_passage.query_page_start})
               </div>
@@ -871,7 +1293,6 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
           )}
         </div>
 
-        {/* Top Keywords & Most Frequent Words */}
         <div className="analytics-grid-2" style={{ marginTop: 18 }}>
           <div>
             <h3 className="section-heading" style={{ fontSize: '0.9rem', marginBottom: 10 }}>

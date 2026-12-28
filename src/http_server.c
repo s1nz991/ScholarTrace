@@ -6,6 +6,7 @@
 #include "st_bulk_importer.h"
 #include "st_doc_parser.h"
 #include "st_fulltext_retriever.h"
+#include "st_hybrid_engine.h"
 #include "st_online_analysis.h"
 #include "st_report.h"
 #include "st_similarity.h"
@@ -255,8 +256,8 @@ static int handle_health(struct mg_connection *conn, void *cbdata) {
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "status", "ok");
     cJSON_AddStringToObject(o, "service", "ScholarTrace");
-    cJSON_AddStringToObject(o, "engine", "ISO C17");
-    cJSON_AddStringToObject(o, "version", "2.1.0-c17");
+    cJSON_AddStringToObject(o, "engine", "ISO C17 + Hybrid NLP");
+    cJSON_AddStringToObject(o, "version", "3.0.0-unified");
     cJSON_AddNumberToObject(o, "indexed_papers", (double)st_index_document_count(st_repo_get_index(ctx->repo)));
     cJSON_AddNumberToObject(o, "unique_fingerprints", (double)st_index_unique_fingerprint_count(st_repo_get_index(ctx->repo)));
     st_repo_unlock(ctx->repo);
@@ -529,7 +530,7 @@ static int handle_analyze(struct mg_connection *conn, void *cbdata) {
     cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
     cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
-    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", true);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
     cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 
@@ -664,7 +665,7 @@ static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata)
     cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
     cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
-    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", false);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", true);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
     cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 
@@ -738,12 +739,122 @@ static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata)
     return 202;
 }
 
+static int handle_analyze_unified_start(struct mg_connection *conn, void *cbdata) {
+    ServerCtx *ctx = (ServerCtx *)cbdata;
+    const struct mg_request_info *ri = mg_get_request_info(conn);
+    if (strcmp(ri->request_method, "POST") != 0) {
+        send_error_json(conn, 405, "Method Not Allowed", "Use POST for /api/analyze/unified");
+        return 405;
+    }
+
+    const char *ct = mg_get_header(conn, "Content-Type");
+    size_t body_len = 0;
+    unsigned char *body = read_request_body(conn, ST_MAX_FILE_SIZE_BYTES + 262144, &body_len);
+    if (!body) {
+        send_error_json(conn, 413, "Payload Too Large", "Submission exceeded maximum size limit (25 MB).");
+        return 413;
+    }
+
+    MultipartForm form;
+    if (parse_multipart(ct, body, body_len, &form) != 0) {
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Expected multipart/form-data submission.");
+        return 400;
+    }
+
+    StAnalysisConfig cfg = st_default_config();
+    cfg.k = mp_field_int(&form, "k", ST_DEFAULT_K);
+    cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
+    cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
+    cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", true);
+    cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
+    cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
+
+    if (cfg.k < 2 || cfg.k > 12 || cfg.w < 1 || cfg.w > 12 ||
+        cfg.min_passage_length < 3 || cfg.min_passage_length > 100) {
+        mp_free(&form);
+        free(body);
+        send_error_json(conn, 400, "Bad Request", "Invalid analysis parameters (k: 2..12, w: 1..12, min_passage_length: 3..100).");
+        return 400;
+    }
+
+    StOnlineAnalysisOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.unified_mode = true;
+    opts.consent_external_search = true;
+    opts.enable_online_discovery = mp_field_bool(&form, "enable_online_discovery", true);
+    opts.enable_reference_check = mp_field_bool(&form, "enable_reference_check", true);
+    opts.enable_semantic = mp_field_bool(&form, "enable_semantic", true);
+    opts.max_queries = mp_field_int(&form, "max_queries", 6);
+    opts.max_candidates_per_query = mp_field_int(&form, "max_candidates_per_query", 6);
+    opts.max_downloads = mp_field_int(&form, "max_downloads", 8);
+    opts.max_ref_downloads = mp_field_int(&form, "max_ref_downloads", 25);
+    opts.timeout_sec = mp_field_int(&form, "timeout_sec", 180);
+    char *prov = mp_field_strdup(&form, "provider");
+    opts.provider_filter = prov;
+
+    const MultipartPart *file_part = mp_find(&form, "file");
+    const MultipartPart *text_part = mp_find(&form, "text");
+    char *title = mp_field_strdup(&form, "title");
+
+    char err[512] = {0};
+    StParsedDoc parsed;
+    char resolved_title[256];
+    int prc = -1;
+
+    if (file_part && file_part->filename[0]) {
+        prc = st_parse_uploaded_bytes(file_part->filename, file_part->data, file_part->data_len, &parsed, err, sizeof(err));
+        if (title && *title) {
+            snprintf(resolved_title, sizeof(resolved_title), "%s", title);
+        } else {
+            st_sanitize_filename(file_part->filename, resolved_title, sizeof(resolved_title));
+            char *dot = strrchr(resolved_title, '.');
+            if (dot) *dot = '\0';
+        }
+    } else if (text_part && text_part->data_len > 0) {
+        prc = st_parse_plain_text((const char *)text_part->data, text_part->data_len, &parsed, err, sizeof(err));
+        snprintf(resolved_title, sizeof(resolved_title), "%s", (title && *title) ? title : "Pasted Academic Submission");
+    } else {
+        snprintf(err, sizeof(err), "Provide either an uploaded file (PDF, DOCX, TXT) or pasted academic text.");
+    }
+
+    free(title);
+    mp_free(&form);
+    free(body);
+
+    if (prc != 0) {
+        free(prov);
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    char job_id[64] = {0};
+    int jrc = st_online_job_start(ctx->repo, &parsed, resolved_title, &cfg, &opts, job_id, sizeof(job_id), err, sizeof(err));
+    free(prov);
+    if (jrc != 0) {
+        st_parsed_doc_free(&parsed);
+        send_error_json(conn, 400, "Bad Request", err);
+        return 400;
+    }
+
+    cJSON *status = st_online_job_status_json(job_id);
+    char *s = status ? cJSON_PrintUnformatted(status) : NULL;
+    cJSON_Delete(status);
+    send_json_response(conn, 202, "Accepted", s ? s : "{}");
+    free(s);
+    return 202;
+}
+
 static int handle_analyze_dispatch(struct mg_connection *conn, void *cbdata) {
     const struct mg_request_info *ri = mg_get_request_info(conn);
     const char *uri = ri->local_uri;
 
     if (strcmp(uri, "/api/analyze") == 0 || strcmp(uri, "/api/analyze/") == 0) {
         return handle_analyze(conn, cbdata);
+    }
+    if (strcmp(uri, "/api/analyze/unified") == 0 || strcmp(uri, "/api/analyze/unified/") == 0) {
+        return handle_analyze_unified_start(conn, cbdata);
     }
     if (strcmp(uri, "/api/analyze/online") == 0 || strcmp(uri, "/api/analyze/online/") == 0) {
         return handle_analyze_online_start(conn, cbdata);

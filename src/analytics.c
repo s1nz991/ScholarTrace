@@ -184,6 +184,151 @@ size_t st_count_distinct_meaningful_range(
     return distinct;
 }
 
+/* Common academic transition / boilerplate phrases excluded when a short match carries no other substance */
+static const char *const ST_ACADEMIC_BOILERPLATE_PHRASES[] = {
+    "in this paper we propose",
+    "in this paper we present",
+    "in this study we investigate",
+    "in this work we propose",
+    "in this work we present",
+    "the remainder of this paper is organized as follows",
+    "the rest of this paper is organized as follows",
+    "this paper is organized as follows",
+    "to the best of our knowledge",
+    "as shown in figure",
+    "as shown in table",
+    "as can be seen from",
+    "it can be seen that",
+    "the experimental results show that",
+    "the experimental results demonstrate that",
+    "experimental results show that the",
+    "in order to evaluate the performance of",
+    "to evaluate the performance of the",
+    "compared with the state of the art",
+    "state of the art methods",
+    "on the other hand",
+    "without loss of generality",
+    "is defined as follows",
+    "can be expressed as",
+    "can be written as",
+    "the results are summarized in table",
+    "the results are shown in table",
+    "in the next section we",
+    "for more details please refer to",
+    "plays an important role in",
+    "has attracted much attention in",
+    "has attracted considerable attention",
+    "in recent years",
+    "all rights reserved",
+    "creative commons attribution license",
+    "preprint submitted to"
+};
+
+static const char *const ST_GENERIC_ACADEMIC_WORDS[] = {
+    "accuracy", "algorithm", "algorithms", "analysis", "approach", "approaches", "art", "average",
+    "based", "benchmark", "comparison", "conclude", "concludes", "conclusion", "data", "dataset",
+    "datasets", "demonstrate", "demonstrates", "detail", "details", "different", "direction",
+    "directions", "discuss", "discusses", "discussion", "effective", "error", "evaluate",
+    "evaluated", "evaluating", "evaluation", "example", "experiment", "experimental", "experiments",
+    "feature", "features", "finally", "follow", "follows", "framework", "future", "high", "higher",
+    "important", "improve", "improved", "improvement", "input", "introduction", "large", "level",
+    "low", "lower", "method", "methodology", "methods", "metric", "metrics", "model", "models",
+    "novel", "number", "obtained", "optimal", "order", "organized", "outperform", "outperforms",
+    "output", "overall", "paper", "parameter", "parameters", "performance", "present", "presented",
+    "presents", "previous", "problem", "process", "propose", "proposed", "rate", "real", "recent",
+    "related", "remainder", "rest", "result", "results", "review", "reviews", "sample", "samples",
+    "section", "sections", "set", "show", "shows", "significant", "similar", "small", "standard",
+    "state", "study", "system", "systems", "task", "tasks", "technique", "techniques", "term",
+    "terms", "test", "testing", "time", "total", "training", "type", "value", "values", "various",
+    "validation", "work", "works"
+};
+
+static bool is_generic_academic_word(const char *w) {
+    if (!w || !*w) return true;
+    size_t n = sizeof(ST_GENERIC_ACADEMIC_WORDS) / sizeof(ST_GENERIC_ACADEMIC_WORDS[0]);
+    for (size_t i = 0; i < n; i++) {
+        if (ascii_strcasecmp(w, ST_GENERIC_ACADEMIC_WORDS[i]) == 0) return true;
+    }
+    return false;
+}
+
+static bool phrase_string_is_boilerplate(const char *joined, size_t token_len, size_t specific_distinct) {
+    if (!joined || !*joined) return true;
+    /* A span containing ZERO domain-specific terms (only stop words, numbers & generic academic words) is boilerplate */
+    if (specific_distinct == 0) return true;
+    size_t pn = sizeof(ST_ACADEMIC_BOILERPLATE_PHRASES) / sizeof(ST_ACADEMIC_BOILERPLATE_PHRASES[0]);
+    size_t hits = 0;
+    for (size_t i = 0; i < pn; i++) {
+        if (strstr(joined, ST_ACADEMIC_BOILERPLATE_PHRASES[i]) != NULL) {
+            hits++;
+        }
+    }
+    if (token_len < 18 && hits >= 1 && specific_distinct <= 2) {
+        return true;
+    }
+    if (hits >= 2 && specific_distinct <= 2) {
+        return true;
+    }
+    return false;
+}
+
+bool st_is_common_academic_phrase_range(const StToken *tokens, size_t start, size_t end) {
+    if (!tokens || end <= start) return true;
+    size_t len = end - start;
+    char buf[1024];
+    size_t w = 0;
+    const char *spec_seen[32];
+    size_t spec_cnt = 0;
+    for (size_t i = start; i < end; i++) {
+        const char *nw = tokens[i].normalized;
+        if (!nw || !*nw) continue;
+        size_t nl = strlen(nw);
+        if (w + nl + 2 < sizeof(buf)) {
+            if (w > 0) buf[w++] = ' ';
+            memcpy(buf + w, nw, nl);
+            w += nl;
+        }
+        if (st_is_meaningful_word(nw) && !is_generic_academic_word(nw)) {
+            bool dup = false;
+            for (size_t j = 0; j < spec_cnt; j++) {
+                if (ascii_strcasecmp(spec_seen[j], nw) == 0) { dup = true; break; }
+            }
+            if (!dup && spec_cnt < 32) spec_seen[spec_cnt++] = nw;
+        }
+    }
+    buf[w] = '\0';
+    return phrase_string_is_boilerplate(buf, len, spec_cnt);
+}
+
+bool st_is_common_academic_phrase_indices(const StToken *tokens, size_t token_count, const size_t *indices, size_t index_count) {
+    if (!tokens || !indices || index_count == 0) return true;
+    char buf[1024];
+    size_t w = 0;
+    const char *spec_seen[32];
+    size_t spec_cnt = 0;
+    for (size_t i = 0; i < index_count; i++) {
+        size_t idx = indices[i];
+        if (idx >= token_count) continue;
+        const char *nw = tokens[idx].normalized;
+        if (!nw || !*nw) continue;
+        size_t nl = strlen(nw);
+        if (w + nl + 2 < sizeof(buf)) {
+            if (w > 0) buf[w++] = ' ';
+            memcpy(buf + w, nw, nl);
+            w += nl;
+        }
+        if (st_is_meaningful_word(nw) && !is_generic_academic_word(nw)) {
+            bool dup = false;
+            for (size_t j = 0; j < spec_cnt; j++) {
+                if (ascii_strcasecmp(spec_seen[j], nw) == 0) { dup = true; break; }
+            }
+            if (!dup && spec_cnt < 32) spec_seen[spec_cnt++] = nw;
+        }
+    }
+    buf[w] = '\0';
+    return phrase_string_is_boilerplate(buf, index_count, spec_cnt);
+}
+
 static double round2(double v) {
     return floor(v * 100.0 + 0.5) / 100.0;
 }
@@ -942,6 +1087,54 @@ static cJSON *build_analytics_core(
             cJSON_AddItemToArray(heatmap, so);
         }
         free(elig_idx);
+    }
+
+    /* C2. Page-wise Similarity Heatmap (1 entry per page in document) */
+    cJSON *page_heatmap = cJSON_AddArrayToObject(analytics, "page_heatmap");
+    if (query_doc && query_doc->page_count > 0) {
+        for (size_t pi = 0; pi < query_doc->page_count; pi++) {
+            int pnum = query_doc->page_spans[pi].page_number;
+            size_t p_cs = query_doc->page_spans[pi].char_start;
+            size_t p_ce = query_doc->page_spans[pi].char_end;
+            size_t p_elig = 0, p_exact = 0, p_mod = 0;
+            size_t first_tok = tok_cnt, last_tok = 0;
+            for (size_t t = 0; t < tok_cnt; t++) {
+                if (query_doc->tokens[t].page != pnum) continue;
+                if (first_tok == tok_cnt) first_tok = t;
+                last_tok = t;
+                if (query_doc->tokens[t].eligible) {
+                    p_elig++;
+                    if (exact_mask && exact_mask[t]) p_exact++;
+                    else if (approx_mask && approx_mask[t]) p_mod++;
+                }
+            }
+            size_t p_matched = p_exact + p_mod;
+            double p_pct = (p_elig > 0) ? round2(((double)p_matched / (double)p_elig) * 100.0) : 0.0;
+            const char *primary_pid = NULL;
+            if (p_matched > 0 && first_tok < tok_cnt) {
+                for (size_t pv = 0; pv < pview_count; pv++) {
+                    if (pviews[pv].query_end_token > first_tok && pviews[pv].query_start_token <= last_tok) {
+                        primary_pid = pviews[pv].passage_id;
+                        break;
+                    }
+                }
+            }
+            char preview[128];
+            make_preview(query_doc->full_text, p_cs, p_ce, preview, sizeof(preview));
+            cJSON *pgo = cJSON_CreateObject();
+            cJSON_AddNumberToObject(pgo, "page", pnum);
+            cJSON_AddNumberToObject(pgo, "char_start", (double)p_cs);
+            cJSON_AddNumberToObject(pgo, "char_end", (double)p_ce);
+            cJSON_AddNumberToObject(pgo, "eligible_words", (double)p_elig);
+            cJSON_AddNumberToObject(pgo, "exact_matched_words", (double)p_exact);
+            cJSON_AddNumberToObject(pgo, "modified_matched_words", (double)p_mod);
+            cJSON_AddNumberToObject(pgo, "matched_words", (double)p_matched);
+            cJSON_AddNumberToObject(pgo, "similarity_percent", p_pct);
+            if (primary_pid) cJSON_AddStringToObject(pgo, "primary_passage_id", primary_pid);
+            else cJSON_AddNullToObject(pgo, "primary_passage_id");
+            cJSON_AddStringToObject(pgo, "preview", preview);
+            cJSON_AddItemToArray(page_heatmap, pgo);
+        }
     }
 
     /* D. Paragraph-Level Analysis */
