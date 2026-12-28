@@ -786,11 +786,11 @@ static int handle_analyze_unified_start(struct mg_connection *conn, void *cbdata
     opts.enable_online_discovery = mp_field_bool(&form, "enable_online_discovery", true);
     opts.enable_reference_check = mp_field_bool(&form, "enable_reference_check", true);
     opts.enable_semantic = mp_field_bool(&form, "enable_semantic", true);
-    opts.max_queries = mp_field_int(&form, "max_queries", 6);
+    opts.max_queries = mp_field_int(&form, "max_queries", 4);
     opts.max_candidates_per_query = mp_field_int(&form, "max_candidates_per_query", 6);
-    opts.max_downloads = mp_field_int(&form, "max_downloads", 8);
+    opts.max_downloads = mp_field_int(&form, "max_downloads", 5);
     opts.max_ref_downloads = mp_field_int(&form, "max_ref_downloads", 25);
-    opts.timeout_sec = mp_field_int(&form, "timeout_sec", 180);
+    opts.timeout_sec = mp_field_int(&form, "timeout_sec", 150);
     char *prov = mp_field_strdup(&form, "provider");
     opts.provider_filter = prov;
 

@@ -1033,6 +1033,61 @@ select:focus-visible,
   border-radius: var(--radius);
 }
 
+/* Collapsible Cited References Panel inside Detailed Report */
+.refs-collapsible-panel {
+  padding: 0;
+  margin-bottom: 16px;
+  overflow: hidden;
+}
+
+.refs-collapsible-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border: none;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.86rem;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.refs-collapsible-toggle:hover {
+  background: var(--surface-muted);
+}
+
+.refs-collapsible-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.refs-caret {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+  width: 12px;
+  display: inline-block;
+}
+
+.refs-collapsible-action {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.refs-collapsible-body {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 0.82rem;

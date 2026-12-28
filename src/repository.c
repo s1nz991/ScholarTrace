@@ -411,6 +411,12 @@ static int run_migrations_v2(sqlite3 *db, char *err_buf, size_t err_sz) {
         "  outcome TEXT NOT NULL,"
         "  updated_at INTEGER NOT NULL"
         ");"
+        "CREATE TABLE IF NOT EXISTS ref_resolution_cache ("
+        "  ref_key TEXT PRIMARY KEY,"
+        "  resolved_json TEXT NOT NULL,"
+        "  updated_at INTEGER NOT NULL,"
+        "  expires_at INTEGER NOT NULL"
+        ");"
         "UPDATE bulk_import_jobs SET status = 'interrupted' WHERE status = 'running';";
     if (sqlite3_exec(db, v21_ddl, NULL, NULL, &sql_err) != SQLITE_OK) {
         sqlite3_free(sql_err);
@@ -932,6 +938,57 @@ int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *pro
         sqlite3_bind_text(stmt, 3, response_json, -1, SQLITE_STATIC);
         sqlite3_bind_int64(stmt, 4, (sqlite3_int64)now);
         sqlite3_bind_int64(stmt, 5, (sqlite3_int64)exp);
+        if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return rc;
+}
+
+int st_repo_ref_cache_get(StRepository *repo, const char *ref_key, char **out_json) {
+    if (out_json) *out_json = NULL;
+    if (!repo || !repo->db || !ref_key || !*ref_key || !out_json) return -1;
+
+    pthread_mutex_lock(&repo->lock);
+    time_t now = time(NULL);
+    sqlite3_stmt *stmt = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(
+            repo->db,
+            "SELECT resolved_json FROM ref_resolution_cache WHERE ref_key = ? AND expires_at > ? LIMIT 1;",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, ref_key, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)now);
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *txt = (const char *)sqlite3_column_text(stmt, 0);
+            if (txt) {
+                *out_json = st_strdup(txt);
+                rc = (*out_json != NULL) ? 0 : -1;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    pthread_mutex_unlock(&repo->lock);
+    return rc;
+}
+
+int st_repo_ref_cache_put(StRepository *repo, const char *ref_key, const char *resolved_json, int ttl_seconds) {
+    if (!repo || !repo->db || !ref_key || !*ref_key || !resolved_json) return -1;
+
+    pthread_mutex_lock(&repo->lock);
+    time_t now = time(NULL);
+    time_t exp = now + (ttl_seconds > 0 ? ttl_seconds : (7 * 86400));
+    sqlite3_stmt *stmt = NULL;
+    int rc = -1;
+    if (sqlite3_prepare_v2(
+            repo->db,
+            "INSERT OR REPLACE INTO ref_resolution_cache (ref_key, resolved_json, updated_at, expires_at) "
+            "VALUES (?, ?, ?, ?);",
+            -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, ref_key, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, resolved_json, -1, SQLITE_STATIC);
+        sqlite3_bind_int64(stmt, 3, (sqlite3_int64)now);
+        sqlite3_bind_int64(stmt, 4, (sqlite3_int64)exp);
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }

@@ -15,14 +15,19 @@ Provides:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
 import sqlite3
 import sys
+import time
+import zlib
 from collections import Counter, defaultdict
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+PREPROC_VERSION = "v3.2"
 
 STOP_WORDS = {
     "a", "about", "above", "across", "after", "again", "against", "al", "all", "almost", "alone",
@@ -219,10 +224,13 @@ def is_noisy_fragment(raw: str, toks: List[Tuple[str, int, int]]) -> bool:
     if re.match(r"^\s*\[\d+\]\s+[A-Z]\.", raw):
         return True
     # Reject author/university affiliation blocks (e.g. "Department of Computer Science ... College of Engineering")
-    low_head = raw[:140].lower()
-    if any(k in low_head for k in ("college of engineering", "department of computer", "university of ", "bengaluru, india", "@gmail.", "@ieee.", "orcid:")):
-        if "abstract" not in low_head or len(toks) < 30:
-            return True
+    low_head = raw[:180].lower()
+    if any(k in low_head for k in (
+        "college of engineering", "department of computer", "department of electrical",
+        "department of electronics", "institute of technology", "faculty of engineering",
+        "university of ", "bengaluru, india", "corresponding author", "@gmail.", "@ieee.", "orcid:"
+    )):
+        return True
     # Reject dense bracket-citation tables like "Model ByteNet [18] Deep-Att [39] GNMT [38]"
     cites = len(CITATION_BRACKET_RE.findall(raw))
     if cites >= 3 and (cites / max(1, len(toks))) >= 0.12:
@@ -564,7 +572,7 @@ def select_candidate_papers(
 
     placeholders = ",".join("?" for _ in selected_ids)
     sql = (
-        f"SELECT id, title, authors_json, year, doi, source_url, source_type, full_text, page_spans_json "
+        f"SELECT id, title, authors_json, year, doi, source_url, source_type, full_text, page_spans_json, content_checksum "
         f"FROM papers WHERE id IN ({placeholders}) AND indexed = 1"
     )
     by_id: Dict[str, Dict[str, Any]] = {}
@@ -583,6 +591,8 @@ def select_candidate_papers(
                 authors = [str(x) for x in a_parsed]
         except Exception:
             pass
+        ft = row[7] or ""
+        cksum = row[9] or hashlib.sha256(ft.encode("utf-8", errors="ignore")).hexdigest()
         by_id[row[0]] = {
             "doc_id": row[0],
             "title": row[1] or row[0],
@@ -591,7 +601,8 @@ def select_candidate_papers(
             "doi": row[4],
             "source_url": row[5],
             "source_type": row[6] or "uploaded_reference",
-            "full_text": row[7] or "",
+            "full_text": ft,
+            "content_checksum": cksum,
             "page_spans": spans_raw,
             "is_cited": row[0] in cited_set,
             "is_priority": row[0] in priority_set,
@@ -604,18 +615,24 @@ def select_candidate_papers(
 
 
 def load_embedding_backend():
-    """Load the best locally hosted dense embedding model (FastEmbed ONNX or Sentence-Transformers)."""
-    try:
-        from fastembed import TextEmbedding  # type: ignore
+    """Return a lazy-loading local dense embedding backend (FastEmbed ONNX or Sentence-Transformers).
+    The heavy ONNX/PyTorch model is only loaded on the first cache miss, making warm-cache runs near-instant."""
+    import importlib.util
+
+    if importlib.util.find_spec("fastembed") is not None:
         model_name = os.environ.get("SCHOLARTRACE_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
         cache_dir = os.environ.get("SCHOLARTRACE_MODEL_CACHE", os.path.expanduser("~/.cache/scholartrace_models"))
-        os.makedirs(cache_dir, exist_ok=True)
-        model = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+        state: Dict[str, Any] = {"model": None}
 
         def encode_fn(texts: List[str]):
             import numpy as np  # type: ignore
             if not texts:
                 return np.zeros((0, 384), dtype=np.float32)
+            if state["model"] is None:
+                from fastembed import TextEmbedding  # type: ignore
+                os.makedirs(cache_dir, exist_ok=True)
+                state["model"] = TextEmbedding(model_name=model_name, cache_dir=cache_dir)
+            model = state["model"]
             # Length-sorted batching avoids ONNX padding short sentences to the longest paragraph (4-6x faster on CPU)
             indexed = [(i, t[:480]) for i, t in enumerate(texts)]
             indexed.sort(key=lambda pair: len(pair[1]))
@@ -629,24 +646,198 @@ def load_embedding_backend():
             return arr / norms
 
         return f"fastembed:{model_name}", encode_fn, True
-    except Exception:
-        pass
 
-    try:
-        from sentence_transformers import SentenceTransformer  # type: ignore
+    if importlib.util.find_spec("sentence_transformers") is not None:
         model_name = os.environ.get("SCHOLARTRACE_EMBED_MODEL", "all-MiniLM-L6-v2")
-        model = SentenceTransformer(model_name)
+        state_st: Dict[str, Any] = {"model": None}
 
         def encode_fn(texts: List[str]):
             import numpy as np  # type: ignore
-            arr = model.encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
+            if not texts:
+                return np.zeros((0, 384), dtype=np.float32)
+            if state_st["model"] is None:
+                from sentence_transformers import SentenceTransformer  # type: ignore
+                state_st["model"] = SentenceTransformer(model_name)
+            arr = state_st["model"].encode(texts, batch_size=64, normalize_embeddings=True, show_progress_bar=False)
             return np.asarray(arr, dtype=np.float32)
 
         return f"sentence_transformers:{model_name}", encode_fn, True
-    except Exception:
-        pass
 
     return "tfidf_concept_fallback", None, False
+
+
+class PersistentEmbeddingCache:
+    """Persistent SQLite embedding cache keyed by (doc_id, content_checksum, model_version, preproc_version)."""
+
+    def __init__(self, main_db_path: str, model_version: str, preproc_version: str):
+        self.model_version = model_version
+        self.preproc_version = preproc_version
+        self.conn: Optional[sqlite3.Connection] = None
+        if not main_db_path:
+            return
+        try:
+            cache_dir = os.path.dirname(os.path.abspath(main_db_path))
+            cache_path = os.path.join(cache_dir, "embedding_cache.db")
+            conn = sqlite3.connect(cache_path, timeout=5.0)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS doc_unit_embeddings (
+                    doc_key TEXT PRIMARY KEY,
+                    model_version TEXT NOT NULL,
+                    preproc_version TEXT NOT NULL,
+                    vec_dim INTEGER NOT NULL,
+                    unit_hashes_json TEXT NOT NULL,
+                    vecs_blob BLOB NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            conn.commit()
+            self.conn = conn
+        except Exception:
+            self.conn = None
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+            self.conn = None
+
+    def make_doc_key(self, doc_id: str, checksum: str) -> str:
+        return f"{doc_id}|{checksum}|{self.model_version}|{self.preproc_version}"
+
+    @staticmethod
+    def unit_hash(text: str) -> str:
+        return hashlib.sha256(text[:480].encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+    def encode_units(
+        self,
+        units: List[Dict[str, Any]],
+        encode_fn,
+        default_doc_id: str = "",
+        default_checksum: str = "",
+    ) -> Tuple[Any, int, int]:
+        import numpy as np  # type: ignore
+
+        n = len(units)
+        if n == 0:
+            return np.zeros((0, 384), dtype=np.float32), 0, 0
+
+        if self.conn is None:
+            return encode_fn([u["text"] for u in units]), 0, n
+
+        unit_keys: List[Tuple[str, str]] = []
+        needed_doc_keys: Set[str] = set()
+        for u in units:
+            did = u.get("doc_id") or default_doc_id
+            ck = u.get("content_checksum") or default_checksum
+            dk = self.make_doc_key(did, ck)
+            uh = self.unit_hash(u["text"])
+            unit_keys.append((dk, uh))
+            needed_doc_keys.add(dk)
+
+        # Load cached per-document embedding maps in one batch query
+        doc_maps: Dict[str, Dict[str, Any]] = {}
+        vec_dim = 0
+        try:
+            dk_list = list(needed_doc_keys)
+            for chunk_s in range(0, len(dk_list), 200):
+                chunk = dk_list[chunk_s:chunk_s + 200]
+                ph = ",".join("?" for _ in chunk)
+                rows = self.conn.execute(
+                    f"SELECT doc_key, vec_dim, unit_hashes_json, vecs_blob FROM doc_unit_embeddings WHERE doc_key IN ({ph})",
+                    chunk,
+                ).fetchall()
+                for r_dk, r_dim, r_uh_json, r_blob in rows:
+                    try:
+                        hashes = json.loads(r_uh_json)
+                        raw = zlib.decompress(r_blob)
+                        arr = np.frombuffer(raw, dtype=np.float16).reshape(len(hashes), int(r_dim))
+                        vec_dim = int(r_dim)
+                        doc_maps[r_dk] = {h: arr[i] for i, h in enumerate(hashes)}
+                    except Exception:
+                        pass
+        except Exception:
+            doc_maps = {}
+
+        hits = 0
+        miss_indices: List[int] = []
+        miss_texts: List[str] = []
+        hit_vecs: Dict[int, Any] = {}
+
+        for i, (dk, uh) in enumerate(unit_keys):
+            dmap = doc_maps.get(dk)
+            if dmap is not None and uh in dmap:
+                hit_vecs[i] = dmap[uh]
+                hits += 1
+            else:
+                miss_indices.append(i)
+                miss_texts.append(units[i]["text"])
+
+        misses = len(miss_indices)
+        miss_arr = None
+        if misses > 0:
+            miss_arr = encode_fn(miss_texts)
+            if miss_arr.shape[0] > 0:
+                vec_dim = int(miss_arr.shape[1])
+
+        if vec_dim <= 0:
+            vec_dim = 384
+
+        out = np.empty((n, vec_dim), dtype=np.float32)
+        for idx, vec16 in hit_vecs.items():
+            out[idx] = vec16.astype(np.float32)
+
+        dirty_docs: Set[str] = set()
+        if misses > 0 and miss_arr is not None:
+            for pos, orig_idx in enumerate(miss_indices):
+                vec32 = miss_arr[pos]
+                out[orig_idx] = vec32
+                dk, uh = unit_keys[orig_idx]
+                if dk not in doc_maps:
+                    doc_maps[dk] = {}
+                doc_maps[dk][uh] = vec32.astype(np.float16)
+                dirty_docs.add(dk)
+
+        # Persist newly computed embeddings back into embedding_cache.db
+        if dirty_docs and self.conn is not None:
+            now_ts = int(time.time())
+            try:
+                rows_to_put = []
+                for dk in dirty_docs:
+                    dmap = doc_maps.get(dk)
+                    if not dmap:
+                        continue
+                    hashes = list(dmap.keys())
+                    stacked = np.vstack([dmap[h] for h in hashes]).astype(np.float16)
+                    blob = zlib.compress(stacked.tobytes(), level=1)
+                    rows_to_put.append((
+                        dk, self.model_version, self.preproc_version,
+                        vec_dim, json.dumps(hashes), blob, now_ts,
+                    ))
+                if rows_to_put:
+                    self.conn.executemany(
+                        """
+                        INSERT INTO doc_unit_embeddings
+                            (doc_key, model_version, preproc_version, vec_dim, unit_hashes_json, vecs_blob, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(doc_key) DO UPDATE SET
+                            vec_dim=excluded.vec_dim,
+                            unit_hashes_json=excluded.unit_hashes_json,
+                            vecs_blob=excluded.vecs_blob,
+                            updated_at=excluded.updated_at
+                        """,
+                        rows_to_put,
+                    )
+                    self.conn.commit()
+            except Exception:
+                pass
+
+        return out, hits, misses
 
 
 def build_tfidf_vectors(q_texts: List[str], s_texts: List[str]) -> Tuple[List[Dict[str, float]], List[Dict[str, float]]]:
@@ -753,20 +944,34 @@ def evaluate_semantic_pair(
             return None
 
         # Tier A: High-confidence pure dense paraphrase (even with minimal lexical overlap)
-        if cos_val >= (0.84 + para_pad) and (not has_bg or margin >= max(min_margin, 0.16)):
-            return "paraphrase_candidate"
+        if is_cited_src:
+            if cos_val >= (0.84 + para_pad) and (not has_bg or margin >= max(min_margin, 0.16)):
+                return "paraphrase_candidate"
+        else:
+            if cos_val >= (0.86 + para_pad) and (not has_bg or margin >= max(min_margin, 0.18)) and specific_shared >= 2:
+                return "paraphrase_candidate"
 
         # Tier B: Dense + multi-concept paraphrase / semantic match
-        if cos_val >= (0.78 + para_pad) and (not has_bg or margin >= min_margin) and len(shared_stems) >= 3 and specific_shared >= 2:
-            return "paraphrase_candidate" if cos_val >= (0.81 + para_pad) else "semantic_related"
+        if is_cited_src:
+            if cos_val >= (0.78 + para_pad) and (not has_bg or margin >= min_margin) and len(shared_stems) >= 3 and specific_shared >= 2:
+                return "paraphrase_candidate" if cos_val >= (0.81 + para_pad) else "semantic_related"
+        else:
+            # Non-cited sources require higher cosine and >=3 domain-specific concepts to prevent cross-domain noise
+            if cos_val >= (0.80 + para_pad) and (not has_bg or margin >= min_margin) and len(shared_stems) >= 4 and specific_shared >= 3:
+                return "paraphrase_candidate" if cos_val >= (0.83 + para_pad) else "semantic_related"
 
-        # Tier C: Cited-source dense match with strong contrast margin (handles heavy synonym substitution)
-        if is_cited_src and cos_val >= (0.77 + para_pad) and (not has_bg or margin >= 0.16) and len(shared_stems) >= 2 and specific_shared >= 1:
+        # Tier C: Cited-source dense match with strong contrast margin (handles heavy synonym substitution
+        # while rejecting same-domain negative controls that only share generic experimental phrasing)
+        if is_cited_src and cos_val >= (0.785 + para_pad) and (not has_bg or margin >= 0.16) and len(shared_stems) >= 2 and specific_shared >= 2:
             return "paraphrase_candidate" if cos_val >= (0.81 + para_pad) else "semantic_related"
 
         # Tier D: Joint dense + rich domain-specific conceptual alignment (catches fluent rewrites of technical prose)
-        if cos_val >= (0.73 + para_pad) and (not has_bg or margin >= max(min_margin, 0.16)) and len(shared_stems) >= 6 and specific_shared >= 4:
-            return "paraphrase_candidate" if (cos_val >= (0.76 + para_pad) and specific_shared >= 6) else "semantic_related"
+        if is_cited_src:
+            if cos_val >= (0.73 + para_pad) and (not has_bg or margin >= max(min_margin, 0.16)) and len(shared_stems) >= 6 and specific_shared >= 4:
+                return "paraphrase_candidate" if (cos_val >= (0.76 + para_pad) and specific_shared >= 6) else "semantic_related"
+        else:
+            if cos_val >= (0.77 + para_pad) and (not has_bg or margin >= 0.18) and len(shared_stems) >= 6 and specific_shared >= 4:
+                return "paraphrase_candidate" if (cos_val >= (0.80 + para_pad) and specific_shared >= 5) else "semantic_related"
 
         return None
     else:
@@ -783,7 +988,9 @@ def evaluate_semantic_pair(
 
 
 def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
+    t_start = time.monotonic()
     sub_text = payload.get("submitted_text") or ""
+    sub_checksum = hashlib.sha256(sub_text.encode("utf-8", errors="ignore")).hexdigest()
     page_spans = payload.get("page_spans") or [{"page": 1, "char_start": 0, "char_end": len(sub_text)}]
     bib_span = payload.get("bib_span") or {}
     bib_start = int(bib_span.get("start", -1)) if bib_span else -1
@@ -857,6 +1064,7 @@ def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
 
         meta_fields = {
             "doc_id": paper["doc_id"],
+            "content_checksum": paper["content_checksum"],
             "paper_title": paper["title"],
             "authors": paper["authors"],
             "year": paper["year"],
@@ -985,6 +1193,8 @@ def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
     backend_name = "disabled"
     dense_active = False
     reviewed_units = 0
+    embed_cache_hits = 0
+    embed_cache_misses = 0
 
     if enable_semantic and src_sents:
         # Build eligible query units: (a) uncovered sentences, plus (b) uncovered multi-sentence paragraphs
@@ -1074,8 +1284,18 @@ def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                 if dense_active and encode_fn is not None:
                     import numpy as np  # type: ignore
-                    q_vecs = encode_fn(q_texts)
-                    s_vecs = encode_fn(s_texts)
+                    emb_cache = PersistentEmbeddingCache(db_path, backend_name, PREPROC_VERSION)
+                    try:
+                        q_vecs, q_hits, q_misses = emb_cache.encode_units(
+                            q_sem_all, encode_fn, default_doc_id="submission", default_checksum=sub_checksum
+                        )
+                        s_vecs, s_hits, s_misses = emb_cache.encode_units(
+                            selected_src_units, encode_fn
+                        )
+                        embed_cache_hits = q_hits + s_hits
+                        embed_cache_misses = q_misses + s_misses
+                    finally:
+                        emb_cache.close()
                     sim_mat = np.matmul(q_vecs, s_vecs.T)
 
                     for qi, qu in enumerate(q_sem_all):
@@ -1251,6 +1471,9 @@ def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
             "avg_cosine_similarity": avg_cos,
             "candidate_papers_checked": len(candidates),
             "cited_papers_checked": cited_papers_checked,
+            "embedding_cache_hits": embed_cache_hits,
+            "embedding_cache_misses": embed_cache_misses,
+            "elapsed_ms": int((time.monotonic() - t_start) * 1000),
             "semantic_sources": semantic_sources,
             "review_note": (
                 "Semantic relatedness is reported separately from lexical textual similarity for human academic review. "

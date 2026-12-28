@@ -4,6 +4,7 @@ import { getSemanticColor, getSourceColor } from './HighlightPalette';
 const DONUT_COLORS = {
   exact: '#243E35',
   modified: '#9A7842',
+  semanticOnly: '#5B4FA3',
   unmatched: '#E3E6E4',
 };
 
@@ -32,10 +33,12 @@ function deriveFallbackAnalytics(report) {
   const elig = Number(summary.eligible_query_tokens || 0);
   const exactTok = Number(summary.unique_exact_matched_tokens || 0);
   const modTok = Number(summary.unique_additional_approx_tokens || 0);
-  const unmTok = Math.max(0, elig - exactTok - modTok);
+  const semOnlyTok = Number(summary.unique_semantic_only_tokens || 0);
+  const unmTok = Math.max(0, elig - exactTok - modTok - semOnlyTok);
   const exactPct = elig > 0 ? Number(((exactTok / elig) * 100).toFixed(2)) : 0;
   const modPct = elig > 0 ? Number(((modTok / elig) * 100).toFixed(2)) : 0;
-  const unmPct = elig > 0 ? Number(Math.max(0, 100 - exactPct - modPct).toFixed(2)) : 0;
+  const semOnlyPct = elig > 0 ? Number(((semOnlyTok / elig) * 100).toFixed(2)) : 0;
+  const unmPct = elig > 0 ? Number(Math.max(0, 100 - exactPct - modPct - semOnlyPct).toFixed(2)) : 0;
 
   const sources = (report?.ranked_sources || []).map((s) => ({
     rank: s.rank,
@@ -62,14 +65,16 @@ function deriveFallbackAnalytics(report) {
     similarity_distribution: {
       exact_tokens: exactTok,
       modified_tokens: modTok,
+      semantic_only_tokens: semOnlyTok,
       unmatched_tokens: unmTok,
       eligible_tokens: elig,
       exact_percent: exactPct,
       modified_percent: modPct,
+      semantic_only_percent: semOnlyPct,
       unmatched_percent: unmPct,
       total_percent: elig > 0 ? 100 : 0,
       unmatched_note:
-        'Unmatched content showed no qualifying lexical match against the compared papers; it does not prove originality.',
+        'Unmatched content showed no qualifying lexical or semantic match against the compared papers; it does not prove originality.',
     },
     source_contributions: {
       sources,
@@ -200,14 +205,20 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
 
   const exactPct = Number(dist.exact_percent || 0);
   const modPct = Number(dist.modified_percent || 0);
+  const semOnlyPct = Number(dist.semantic_only_percent || 0);
   const unmPct = Number(dist.unmatched_percent || 0);
   const totalPct = Number(dist.total_percent || 0);
+  const overallContentPct = Number(
+    report?.summary?.overall_content_similarity_percent ?? (exactPct + modPct + semOnlyPct)
+  );
+  const verifiedTextualPct = exactPct + modPct;
 
-  // SVG Donut math
+  // SVG Donut math (4 mutually exclusive segments summing to 100%)
   const radius = 58;
   const circumference = 2 * Math.PI * radius;
   const exactDash = (exactPct / 100) * circumference;
   const modDash = (modPct / 100) * circumference;
+  const semDash = (semOnlyPct / 100) * circumference;
   const unmDash = (unmPct / 100) * circumference;
 
   const maxSourceWords = useMemo(
@@ -228,18 +239,23 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
   const hoveredSeg =
     activeSegIdx != null && heatmap[activeSegIdx] ? heatmap[activeSegIdx] : null;
 
-  const totalMatchPassages =
+  const semPassagesCount = Number(matchDist.semantic_passages ?? semMatches.length ?? 0);
+  const semOnlyWordsCount = Number(matchDist.semantic_only_words ?? dist.semantic_only_tokens ?? 0);
+  const totalLexicalPassages =
     Number(matchDist.exact_passages || 0) + Number(matchDist.modified_passages || 0);
+  const totalMatchPassages = totalLexicalPassages + semPassagesCount;
   const totalMatchWords =
-    Number(matchDist.exact_words || 0) + Number(matchDist.modified_words || 0);
+    Number(matchDist.exact_words || 0) + Number(matchDist.modified_words || 0) + semOnlyWordsCount;
   const exactPassageShare =
     totalMatchPassages > 0 ? (matchDist.exact_passages / totalMatchPassages) * 100 : 0;
   const modPassageShare =
     totalMatchPassages > 0 ? (matchDist.modified_passages / totalMatchPassages) * 100 : 0;
+  const semPassageShare =
+    totalMatchPassages > 0 ? (semPassagesCount / totalMatchPassages) * 100 : 0;
   const citedPassageShare =
-    totalMatchPassages > 0 ? (matchDist.cited_passages / totalMatchPassages) * 100 : 0;
+    totalLexicalPassages > 0 ? (matchDist.cited_passages / totalLexicalPassages) * 100 : 0;
   const uncitedPassageShare =
-    totalMatchPassages > 0 ? (matchDist.uncited_passages / totalMatchPassages) * 100 : 0;
+    totalLexicalPassages > 0 ? (matchDist.uncited_passages / totalLexicalPassages) * 100 : 0;
 
   return (
     <div className="analytics-stack" data-testid="report-analytics-view">
@@ -268,9 +284,9 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 width="160"
                 height="160"
                 role="img"
-                aria-label={`Similarity breakdown: ${exactPct.toFixed(2)}% exact matching, ${modPct.toFixed(2)}% modified matching, ${unmPct.toFixed(2)}% unmatched content.`}
+                aria-label={`Overall content similarity breakdown: ${exactPct.toFixed(2)}% exact matching, ${modPct.toFixed(2)}% modified matching, ${semOnlyPct.toFixed(2)}% semantic-only review, ${unmPct.toFixed(2)}% unmatched content.`}
               >
-                <title>Similarity Breakdown Donut Chart</title>
+                <title>Overall Content Similarity Breakdown Donut Chart</title>
                 <circle
                   cx="80"
                   cy="80"
@@ -289,9 +305,22 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                       stroke={DONUT_COLORS.unmatched}
                       strokeWidth="22"
                       strokeDasharray={`${unmDash} ${circumference}`}
-                      strokeDashoffset={-(exactDash + modDash)}
+                      strokeDashoffset={-(exactDash + modDash + semDash)}
                       transform="rotate(-90 80 80)"
                     />
+                    {semOnlyPct > 0 && (
+                      <circle
+                        cx="80"
+                        cy="80"
+                        r={radius}
+                        fill="none"
+                        stroke={DONUT_COLORS.semanticOnly}
+                        strokeWidth="22"
+                        strokeDasharray={`${semDash} ${circumference}`}
+                        strokeDashoffset={-(exactDash + modDash)}
+                        transform="rotate(-90 80 80)"
+                      />
+                    )}
                     {modPct > 0 && (
                       <circle
                         cx="80"
@@ -322,19 +351,19 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 )}
                 <text
                   x="80"
-                  y="76"
+                  y="75"
                   textAnchor="middle"
-                  style={{ fontSize: '20px', fontWeight: 700, fill: '#222222' }}
+                  style={{ fontSize: '19px', fontWeight: 700, fill: '#222222' }}
                 >
-                  {(exactPct + modPct).toFixed(1)}%
+                  {overallContentPct.toFixed(1)}%
                 </text>
                 <text
                   x="80"
-                  y="94"
+                  y="93"
                   textAnchor="middle"
-                  style={{ fontSize: '10.5px', fill: '#666666' }}
+                  style={{ fontSize: '9.5px', fill: '#666666' }}
                 >
-                  textual
+                  overall content
                 </text>
               </svg>
             </div>
@@ -343,7 +372,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
               <div className="legend-row">
                 <span className="legend-dot" style={{ background: DONUT_COLORS.exact }} />
                 <div className="legend-text">
-                  <div className="legend-label">Exact matching content</div>
+                  <div className="legend-label">Exact matching (verified)</div>
                   <div className="legend-sub">
                     {Number(dist.exact_tokens || 0).toLocaleString()} words
                   </div>
@@ -356,13 +385,26 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
               <div className="legend-row">
                 <span className="legend-dot" style={{ background: DONUT_COLORS.modified }} />
                 <div className="legend-text">
-                  <div className="legend-label">Modified matching content</div>
+                  <div className="legend-label">Modified matching (verified)</div>
                   <div className="legend-sub">
                     {Number(dist.modified_tokens || 0).toLocaleString()} aligned words
                   </div>
                 </div>
                 <strong className="legend-val" data-testid="dist-modified-pct">
                   {modPct.toFixed(2)}%
+                </strong>
+              </div>
+
+              <div className="legend-row">
+                <span className="legend-dot" style={{ background: DONUT_COLORS.semanticOnly }} />
+                <div className="legend-text">
+                  <div className="legend-label">Semantic-only (review)</div>
+                  <div className="legend-sub">
+                    {Number(dist.semantic_only_tokens || 0).toLocaleString()} non-overlapping words
+                  </div>
+                </div>
+                <strong className="legend-val" data-testid="dist-semantic-pct">
+                  {semOnlyPct.toFixed(2)}%
                 </strong>
               </div>
 
@@ -383,7 +425,9 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
               </div>
 
               <div className="legend-total">
-                <span>Mutually exclusive textual total</span>
+                <span>
+                  Verified textual: {verifiedTextualPct.toFixed(2)}% · Mutually exclusive total
+                </span>
                 <strong>{totalPct.toFixed(2)}%</strong>
               </div>
             </div>
@@ -391,7 +435,7 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
 
           <p className="analytics-note">
             {dist.unmatched_note ||
-              'Unmatched content showed no qualifying lexical match against compared papers and does not prove originality.'}
+              'Unmatched content showed no qualifying lexical or semantic match against compared papers and does not prove originality.'}
           </p>
 
           {showDistTable && (
@@ -406,14 +450,21 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                 </thead>
                 <tbody>
                   <tr>
-                    <td>Exact matching content</td>
+                    <td>Exact matching content (verified textual)</td>
                     <td className="col-num">{Number(dist.exact_tokens || 0).toLocaleString()}</td>
                     <td className="col-num">{exactPct.toFixed(2)}%</td>
                   </tr>
                   <tr>
-                    <td>Modified matching content</td>
+                    <td>Modified matching content (verified textual)</td>
                     <td className="col-num">{Number(dist.modified_tokens || 0).toLocaleString()}</td>
                     <td className="col-num">{modPct.toFixed(2)}%</td>
+                  </tr>
+                  <tr>
+                    <td>Semantic-only content (review candidate)</td>
+                    <td className="col-num">
+                      {Number(dist.semantic_only_tokens || 0).toLocaleString()}
+                    </td>
+                    <td className="col-num">{semOnlyPct.toFixed(2)}%</td>
                   </tr>
                   <tr>
                     <td>Unmatched content (not proven original)</td>
@@ -557,35 +608,36 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
 
       {/* Row 2: Exact vs Modified Match Distribution + Reference Retrieval Coverage Chart */}
       <div className="analytics-grid-2">
-        {/* 3. Exact vs Modified Match Distribution */}
+        {/* 3. Exact, Modified & Semantic Match Distribution */}
         <section className="panel" aria-labelledby="match-dist-heading" data-testid="match-distribution-chart">
           <div className="section-header">
             <h2 id="match-dist-heading" className="section-heading">
-              Exact vs. modified match distribution
+              Exact, modified &amp; semantic match distribution
             </h2>
           </div>
 
           {totalMatchPassages === 0 ? (
             <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.88rem' }}>
-              No lexical exact or modified passages detected in this document.
+              No exact, modified, or qualifying semantic passages were detected in this document.
             </p>
           ) : (
             <div className="match-dist-bars">
               <div>
                 <div className="hbar-label-row">
-                  <span>Exact vs. modified passages ({totalMatchPassages} total)</span>
+                  <span>Passages by match type ({totalMatchPassages} total)</span>
                   <span className="hbar-meta">
-                    {matchDist.exact_passages} exact · {matchDist.modified_passages} modified
+                    {matchDist.exact_passages} exact · {matchDist.modified_passages} modified ·{' '}
+                    {semPassagesCount} semantic
                   </span>
                 </div>
-                <div className="stacked-bar" role="img" aria-label="Exact versus modified passage ratio">
+                <div className="stacked-bar" role="img" aria-label="Exact, modified, and semantic passage ratio">
                   {exactPassageShare > 0 && (
                     <div
                       style={{
                         width: `${exactPassageShare}%`,
                         background: DONUT_COLORS.exact,
                       }}
-                      title={`Exact: ${matchDist.exact_passages} passages`}
+                      title={`Exact (verified): ${matchDist.exact_passages} passages`}
                     />
                   )}
                   {modPassageShare > 0 && (
@@ -594,7 +646,16 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                         width: `${modPassageShare}%`,
                         background: DONUT_COLORS.modified,
                       }}
-                      title={`Modified: ${matchDist.modified_passages} passages`}
+                      title={`Modified (verified): ${matchDist.modified_passages} passages`}
+                    />
+                  )}
+                  {semPassageShare > 0 && (
+                    <div
+                      style={{
+                        width: `${semPassageShare}%`,
+                        background: DONUT_COLORS.semanticOnly,
+                      }}
+                      title={`Semantic-only (review): ${semPassagesCount} passages`}
                     />
                   )}
                 </div>
@@ -602,10 +663,11 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
 
               <div>
                 <div className="hbar-label-row">
-                  <span>Exact vs. modified matched words ({totalMatchWords.toLocaleString()} total)</span>
+                  <span>Deduplicated matched words ({totalMatchWords.toLocaleString()} total)</span>
                   <span className="hbar-meta">
                     {Number(matchDist.exact_words || 0).toLocaleString()} exact ·{' '}
-                    {Number(matchDist.modified_words || 0).toLocaleString()} modified
+                    {Number(matchDist.modified_words || 0).toLocaleString()} modified ·{' '}
+                    {semOnlyWordsCount.toLocaleString()} semantic-only
                   </span>
                 </div>
                 <div className="stacked-bar">
@@ -625,31 +687,41 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                       }}
                     />
                   )}
+                  {totalMatchWords > 0 && semOnlyWordsCount > 0 && (
+                    <div
+                      style={{
+                        width: `${(semOnlyWordsCount / totalMatchWords) * 100}%`,
+                        background: DONUT_COLORS.semanticOnly,
+                      }}
+                    />
+                  )}
                 </div>
               </div>
 
-              <div>
-                <div className="hbar-label-row">
-                  <span>Citation attribution across matched passages</span>
-                  <span className="hbar-meta">
-                    {matchDist.cited_passages} cited · {matchDist.uncited_passages} uncited
-                  </span>
+              {totalLexicalPassages > 0 && (
+                <div>
+                  <div className="hbar-label-row">
+                    <span>Citation attribution (verified textual passages)</span>
+                    <span className="hbar-meta">
+                      {matchDist.cited_passages} cited · {matchDist.uncited_passages} uncited
+                    </span>
+                  </div>
+                  <div className="stacked-bar">
+                    {citedPassageShare > 0 && (
+                      <div
+                        style={{ width: `${citedPassageShare}%`, background: '#518771' }}
+                        title={`Cited: ${matchDist.cited_passages}`}
+                      />
+                    )}
+                    {uncitedPassageShare > 0 && (
+                      <div
+                        style={{ width: `${uncitedPassageShare}%`, background: '#B42318' }}
+                        title={`Uncited: ${matchDist.uncited_passages}`}
+                      />
+                    )}
+                  </div>
                 </div>
-                <div className="stacked-bar">
-                  {citedPassageShare > 0 && (
-                    <div
-                      style={{ width: `${citedPassageShare}%`, background: '#518771' }}
-                      title={`Cited: ${matchDist.cited_passages}`}
-                    />
-                  )}
-                  {uncitedPassageShare > 0 && (
-                    <div
-                      style={{ width: `${uncitedPassageShare}%`, background: '#B42318' }}
-                      title={`Uncited: ${matchDist.uncited_passages}`}
-                    />
-                  )}
-                </div>
-              </div>
+              )}
             </div>
           )}
         </section>

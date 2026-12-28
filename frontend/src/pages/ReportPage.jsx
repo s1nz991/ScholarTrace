@@ -137,7 +137,8 @@ function deriveSemanticSources(report) {
 }
 
 export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
-  const [activeTab, setActiveTab] = useState('detailed'); // 'detailed' | 'references' | 'analytics'
+  const [activeTab, setActiveTab] = useState('detailed'); // 'detailed' | 'analytics'
+  const [showRefsDrawer, setShowRefsDrawer] = useState(false);
   const [matchTypeFilter, setMatchTypeFilter] = useState('all'); // 'all' | 'exact' | 'potential_modified'
   const [citationFilter, setCitationFilter] = useState('all'); // 'all' | 'uncited' | 'cited'
   const [showSemanticHighlights, setShowSemanticHighlights] = useState(true);
@@ -153,12 +154,14 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
   const [refUploadError, setRefUploadError] = useState('');
   const refFileInputRef = useRef(null);
   const activeUploadRefObj = useRef(null);
+  const refsSectionRef = useRef(null);
   const markRefs = useRef({});
   const semMarkRefs = useRef({});
   const segOffsetRefs = useRef([]);
 
   useEffect(() => {
     setActiveTab('detailed');
+    setShowRefsDrawer(false);
     setMatchTypeFilter('all');
     setCitationFilter('all');
     setShowSemanticHighlights(true);
@@ -613,6 +616,44 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
     : coverage?.transparency_note ||
       'Similarity scores reflect only papers whose full text was legally retrieved and compared. Metadata or abstracts are never counted as full text.';
 
+  const overallContentPct = Number(
+    summary.overall_content_similarity_percent ?? summary.overall_similarity_percent ?? 0
+  );
+  const verifiedTextualPct = Number(
+    summary.textual_similarity_percent ??
+      Number(summary.exact_similarity_percent || 0) +
+        Number(summary.additional_approx_similarity_percent || 0)
+  );
+  const semOnlyPct = Number(
+    summary.semantic_only_similarity_percent ??
+      report.analytics?.similarity_distribution?.semantic_only_percent ??
+      semReview?.semantic_similarity_percent ??
+      0
+  );
+  const unmatchedPct = Number(
+    summary.unmatched_content_percent ??
+      report.analytics?.similarity_distribution?.unmatched_percent ??
+      Math.max(0, 100 - overallContentPct)
+  );
+  const distinctMatchedSources = Number(
+    summary.total_matching_sources_count ??
+      new Set([
+        ...(sources || []).map((s) => s.doc_id),
+        ...(semanticSources || []).map((s) => s.doc_id),
+      ]).size
+  );
+  const unavailableRefsCount = refsCov ? refsCov.paywalled + refsCov.failed + refsCov.unresolved : 0;
+
+  function openUnavailableReferencesPanel() {
+    setActiveTab('detailed');
+    setShowRefsDrawer(true);
+    setTimeout(() => {
+      if (refsSectionRef.current && typeof refsSectionRef.current.scrollIntoView === 'function') {
+        refsSectionRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 30);
+  }
+
   return (
     <div>
       {/* Hidden file picker for legally obtained paywalled reference PDFs */}
@@ -657,7 +698,7 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
         </div>
       </div>
 
-      {/* Report Tabs: Detailed report | References | Analytics */}
+      {/* Report Tabs: Strictly Two Tabs — Detailed report | Analytics */}
       <div className="tab-bar no-print" role="tablist" aria-label="Report views">
         <button
           type="button"
@@ -668,17 +709,6 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
         >
           Detailed report
         </button>
-        {refsCov && refsCov.total > 0 && (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'references'}
-            className={`tab-btn ${activeTab === 'references' ? 'active' : ''}`}
-            onClick={() => setActiveTab('references')}
-          >
-            References ({refsCov.accessible}/{refsCov.total})
-          </button>
-        )}
         <button
           type="button"
           role="tab"
@@ -748,7 +778,7 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                   type="button"
                   className="link-btn"
                   style={{ fontSize: '0.79rem' }}
-                  onClick={() => setActiveTab('references')}
+                  onClick={openUnavailableReferencesPanel}
                 >
                   Review unavailable references &amp; upload PDFs
                 </button>
@@ -772,144 +802,190 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
 
       {activeTab === 'analytics' ? (
         <ReportAnalytics report={report} onJumpToPassage={handleJumpFromAnalytics} />
-      ) : activeTab === 'references' && refsCov ? (
-        /* References Coverage & Legal PDF Upload Tab */
-        <section className="panel" data-testid="references-coverage-panel">
-          <div className="section-header">
-            <div>
-              <h2 className="section-heading">
-                Cited reference retrieval coverage ({refsCov.accessible} of{' '}
-                {refsCov.total} full text retrieved)
-              </h2>
-              <p className="analytics-sub">
-                Paywalled or access-restricted references are never bypassed. You may upload legally
-                obtained PDF copies directly into your repository below.
-              </p>
-            </div>
-          </div>
-
-          {refUploadMessage && (
-            <div className="notice notice-success" role="status">
-              {refUploadMessage}
-            </div>
-          )}
-          {refUploadError && (
-            <div className="notice notice-error" role="alert">
-              {refUploadError}
-            </div>
-          )}
-
-          <div className="kpi-grid" style={{ marginBottom: 16 }}>
-            <div className="kpi-card">
-              <div className="kpi-label">Extracted references</div>
-              <div className="kpi-value">{refsCov.total}</div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Local repository match</div>
-              <div className="kpi-value">{refsCov.local}</div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Retrieved full text</div>
-              <div className="kpi-value">{refsCov.retrieved}</div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Paywalled / metadata only</div>
-              <div className="kpi-value">{refsCov.paywalled}</div>
-            </div>
-            <div className="kpi-card">
-              <div className="kpi-label">Failed / unresolved</div>
-              <div className="kpi-value">{refsCov.failed + refsCov.unresolved}</div>
-            </div>
-          </div>
-
-          <div className="table-wrap">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Ref</th>
-                  <th>Title &amp; Authors</th>
-                  <th className="col-num">Year</th>
-                  <th>Status</th>
-                  <th>Link</th>
-                  <th className="col-action">Repository</th>
-                </tr>
-              </thead>
-              <tbody>
-                {refEntries.map((r) => {
-                  const key = r.citation_key || String(r.index);
-                  const wasUploaded = Boolean(uploadedRefs[key]);
-                  const st = wasUploaded
-                    ? { label: 'Uploaded & Indexed', cls: 'indexed' }
-                    : formatRefStatus(r.status);
-                  const needsUpload =
-                    !wasUploaded &&
-                    r.status !== 'indexed_local' &&
-                    r.status !== 'matched_local' &&
-                    r.status !== 'retrieved_full_text';
-                  return (
-                    <tr key={key}>
-                      <td className="mono" style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
-                        {r.citation_key}
-                      </td>
-                      <td>
-                        <div style={{ fontWeight: 500, lineHeight: 1.35 }}>{r.title}</div>
-                        <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                          {r.authors || 'Unknown authors'}
-                          {r.doi ? ` · DOI: ${r.doi}` : ''}
-                        </div>
-                        {r.detail && (
-                          <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: 2 }}>
-                            {r.detail}
-                          </div>
-                        )}
-                      </td>
-                      <td className="col-num">{r.year || '—'}</td>
-                      <td>
-                        <span className={`status-badge ${st.cls}`}>{st.label}</span>
-                      </td>
-                      <td style={{ whiteSpace: 'nowrap', fontSize: '0.8rem' }}>
-                        {r.source_url ? (
-                          <a href={r.source_url} target="_blank" rel="noopener noreferrer">
-                            Open
-                          </a>
-                        ) : r.doi ? (
-                          <a
-                            href={`https://doi.org/${encodeURIComponent(r.doi)}`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                          >
-                            DOI
-                          </a>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="col-action">
-                        {needsUpload ? (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            disabled={uploadingRefKey === key}
-                            onClick={() => triggerRefPdfUpload(r)}
-                          >
-                            {uploadingRefKey === key ? 'Uploading…' : 'Upload PDF'}
-                          </button>
-                        ) : (
-                          <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                            In corpus
-                          </span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
       ) : (
-        /* 70 / 30 Document Review Layout */
-        <div className="report-workspace">
+        /* Detailed Report View: Collapsible References Summary + 70 / 30 Document Review Layout */
+        <>
+          {refsCov && refsCov.total > 0 && (
+            <section
+              ref={refsSectionRef}
+              className="panel refs-collapsible-panel no-print"
+              data-testid="references-collapsible-section"
+              aria-label="Cited references and unavailable sources"
+            >
+              <button
+                type="button"
+                className="refs-collapsible-toggle"
+                aria-expanded={showRefsDrawer}
+                onClick={() => setShowRefsDrawer((v) => !v)}
+                data-testid="toggle-references-drawer"
+              >
+                <div className="refs-collapsible-summary">
+                  <span className="refs-caret" aria-hidden="true">
+                    {showRefsDrawer ? '▾' : '▸'}
+                  </span>
+                  <strong>
+                    Cited references ({refsCov.accessible} / {refsCov.total} full text retrieved ·{' '}
+                    {refsCov.coverage_percent.toFixed(1)}%)
+                  </strong>
+                  {unavailableRefsCount > 0 ? (
+                    <span className="status-badge busy">
+                      {unavailableRefsCount} unavailable / paywalled
+                    </span>
+                  ) : (
+                    <span className="status-badge indexed">All full texts retrieved</span>
+                  )}
+                </div>
+                <span className="refs-collapsible-action">
+                  {showRefsDrawer
+                    ? 'Hide reference details'
+                    : unavailableRefsCount > 0
+                    ? 'Inspect & upload legal PDFs'
+                    : 'View reference details'}
+                </span>
+              </button>
+
+              {showRefsDrawer && (
+                <div className="refs-collapsible-body" data-testid="references-coverage-panel">
+                  <div className="section-header" style={{ marginBottom: 12 }}>
+                    <p className="analytics-sub" style={{ margin: 0 }}>
+                      Paywalled or access-restricted references are never bypassed. Upload legally
+                      obtained PDF copies directly below or via the{' '}
+                      <button
+                        type="button"
+                        className="link-btn"
+                        style={{ fontSize: '0.82rem' }}
+                        onClick={() => onNavigate?.('repository')}
+                      >
+                        Repository
+                      </button>
+                      .
+                    </p>
+                  </div>
+
+                  {refUploadMessage && (
+                    <div className="notice notice-success" role="status">
+                      {refUploadMessage}
+                    </div>
+                  )}
+                  {refUploadError && (
+                    <div className="notice notice-error" role="alert">
+                      {refUploadError}
+                    </div>
+                  )}
+
+                  <div className="kpi-grid" style={{ marginBottom: 14 }}>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Extracted references</div>
+                      <div className="kpi-value">{refsCov.total}</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Local repository match</div>
+                      <div className="kpi-value">{refsCov.local}</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Retrieved full text</div>
+                      <div className="kpi-value">{refsCov.retrieved}</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Paywalled / metadata only</div>
+                      <div className="kpi-value">{refsCov.paywalled}</div>
+                    </div>
+                    <div className="kpi-card">
+                      <div className="kpi-label">Failed / unresolved</div>
+                      <div className="kpi-value">{refsCov.failed + refsCov.unresolved}</div>
+                    </div>
+                  </div>
+
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Ref</th>
+                          <th>Title &amp; Authors</th>
+                          <th className="col-num">Year</th>
+                          <th>Status</th>
+                          <th>Link</th>
+                          <th className="col-action">Repository</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {refEntries.map((r) => {
+                          const key = r.citation_key || String(r.index);
+                          const wasUploaded = Boolean(uploadedRefs[key]);
+                          const st = wasUploaded
+                            ? { label: 'Uploaded & Indexed', cls: 'indexed' }
+                            : formatRefStatus(r.status);
+                          const needsUpload =
+                            !wasUploaded &&
+                            r.status !== 'indexed_local' &&
+                            r.status !== 'matched_local' &&
+                            r.status !== 'retrieved_full_text';
+                          return (
+                            <tr key={key}>
+                              <td className="mono" style={{ whiteSpace: 'nowrap', fontWeight: 600 }}>
+                                {r.citation_key}
+                              </td>
+                              <td>
+                                <div style={{ fontWeight: 500, lineHeight: 1.35 }}>{r.title}</div>
+                                <div style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                                  {r.authors || 'Unknown authors'}
+                                  {r.doi ? ` · DOI: ${r.doi}` : ''}
+                                </div>
+                                {r.detail && (
+                                  <div style={{ fontSize: '0.76rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+                                    {r.detail}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="col-num">{r.year || '—'}</td>
+                              <td>
+                                <span className={`status-badge ${st.cls}`}>{st.label}</span>
+                              </td>
+                              <td style={{ whiteSpace: 'nowrap', fontSize: '0.8rem' }}>
+                                {r.source_url ? (
+                                  <a href={r.source_url} target="_blank" rel="noopener noreferrer">
+                                    Open
+                                  </a>
+                                ) : r.doi ? (
+                                  <a
+                                    href={`https://doi.org/${encodeURIComponent(r.doi)}`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                  >
+                                    DOI
+                                  </a>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                              <td className="col-action">
+                                {needsUpload ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    disabled={uploadingRefKey === key}
+                                    onClick={() => triggerRefPdfUpload(r)}
+                                  >
+                                    {uploadingRefKey === key ? 'Uploading…' : 'Upload PDF'}
+                                  </button>
+                                ) : (
+                                  <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
+                                    In corpus
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
+
+          <div className="report-workspace">
           {/* Left Section (~70%): Document Reader + Separate Semantic Passage Review */}
           <div>
             <div className="report-doc-toolbar no-print">
@@ -1279,43 +1355,48 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
 
           {/* Right Section (~30%): Summary, Inspector, Ranked Sources */}
           <aside className="report-sidebar" aria-label="Similarity summary and sources">
-            {/* Compact Summary Block */}
+            {/* Compact Summary Block — Overall Content Similarity (union-deduplicated) */}
             <div className="summary-box">
               <div className="summary-score-row">
-                <span className="summary-score-label">Textual similarity</span>
+                <span className="summary-score-label">Overall content similarity</span>
                 <span
                   className="summary-score-value"
                   data-testid="overall-similarity-value"
                 >
-                  {summary.overall_similarity_percent.toFixed(2)}%
+                  {overallContentPct.toFixed(2)}%
                 </span>
               </div>
 
               <dl className="summary-metrics">
-                <dt>Exact / modified</dt>
-                <dd>
-                  {summary.exact_similarity_percent.toFixed(1)}% / +
-                  {summary.additional_approx_similarity_percent.toFixed(1)}%
+                <dt>Verified textual</dt>
+                <dd data-testid="textual-similarity-value">
+                  {verifiedTextualPct.toFixed(1)}% ({summary.exact_similarity_percent.toFixed(1)}%
+                  {' '}exact · +{summary.additional_approx_similarity_percent.toFixed(1)}% mod)
                 </dd>
 
-                {semReview && (
-                  <>
-                    <dt>Semantic review (separate)</dt>
-                    <dd data-testid="semantic-similarity-value">
-                      {Number(semReview.semantic_similarity_percent || 0).toFixed(1)}% (
-                      {semReview.semantic_match_count ?? 0})
-                    </dd>
-                  </>
-                )}
+                <dt>Semantic-only (review)</dt>
+                <dd data-testid="semantic-similarity-value">
+                  {semOnlyPct.toFixed(1)}% ({semReview?.semantic_match_count ?? semMatches.length})
+                </dd>
 
-                <dt>Matched words</dt>
-                <dd>{summary.unique_total_matched_tokens.toLocaleString()}</dd>
+                <dt>Unmatched content</dt>
+                <dd data-testid="unmatched-content-value">{unmatchedPct.toFixed(1)}%</dd>
 
-                <dt>Eligible words</dt>
-                <dd>{summary.eligible_query_tokens.toLocaleString()}</dd>
+                <dt>Matched / eligible words</dt>
+                <dd>
+                  {summary.unique_total_matched_tokens.toLocaleString()} /{' '}
+                  {summary.eligible_query_tokens.toLocaleString()}
+                </dd>
 
                 <dt>Matching sources</dt>
-                <dd>{summary.matching_sources_count}</dd>
+                <dd>
+                  {distinctMatchedSources}
+                  {semanticSources.length > 0 && (
+                    <span style={{ color: 'var(--text-secondary)', fontWeight: 400 }}>
+                      {' '}({sources.length} textual, {semanticSources.length} semantic)
+                    </span>
+                  )}
+                </dd>
 
                 {refsCov && refsCov.total > 0 && (
                   <>
@@ -1530,13 +1611,15 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
 
             {/* Academic Integrity Disclaimer */}
             <div className="report-disclaimer">
-              Textual similarity is computed from the union of verified matched eligible words
-              (preventing double counting) across actually retrieved full-text sources. Semantic
-              relatedness is reported separately for human review and does not by itself establish
+              Overall content similarity combines the union of exact, modified, and qualifying
+              semantic-only matched regions across retrieved full-text sources without double
+              counting overlapping words. Verified textual matches and semantic review candidates
+              are distinguished explicitly; shared subject matter alone does not establish
               plagiarism.
             </div>
           </aside>
         </div>
+        </>
       )}
     </div>
   );

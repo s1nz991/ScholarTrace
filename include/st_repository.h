@@ -175,6 +175,10 @@ int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *pro
 /* Bulk import checkpoint & deduplication ledger persistence */
 bool st_repo_bulk_seen_exists(StRepository *repo, const char *key_hash);
 int st_repo_bulk_seen_mark(StRepository *repo, const char *key_hash, const char *provider, const char *outcome);
+
+/* Persistent resolved-reference metadata & outcome cache (avoids redundant remote API/paywall retries) */
+int st_repo_ref_cache_get(StRepository *repo, const char *ref_key, char **out_json);
+int st_repo_ref_cache_put(StRepository *repo, const char *ref_key, const char *resolved_json, int ttl_seconds);
 int st_repo_bulk_job_save(
     StRepository *repo,
     const char *job_id,

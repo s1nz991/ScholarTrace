@@ -84,10 +84,15 @@ const V2_REPORT = {
     },
   ],
   summary: {
-    overall_similarity_percent: 45.0,
+    overall_content_similarity_percent: 57.0,
+    overall_similarity_percent: 57.0,
+    textual_similarity_percent: 45.0,
     exact_similarity_percent: 35.0,
     additional_approx_similarity_percent: 10.0,
+    semantic_only_similarity_percent: 12.0,
+    unmatched_content_percent: 43.0,
     matching_sources_count: 2,
+    total_matching_sources_count: 2,
     exact_passage_count: 2,
     modified_passage_count: 1,
     total_query_tokens: 100,
@@ -96,7 +101,10 @@ const V2_REPORT = {
     excluded_quote_tokens: 0,
     unique_exact_matched_tokens: 35,
     unique_additional_approx_tokens: 10,
-    unique_total_matched_tokens: 45,
+    unique_lexical_matched_tokens: 45,
+    unique_semantic_only_tokens: 12,
+    unique_total_matched_tokens: 57,
+    unmatched_tokens: 43,
     denominator_note: 'Denominator is 100 eligible words.',
   },
   exclusions: {
@@ -210,14 +218,16 @@ const V2_REPORT = {
     similarity_distribution: {
       exact_tokens: 35,
       modified_tokens: 10,
-      unmatched_tokens: 55,
+      semantic_only_tokens: 12,
+      unmatched_tokens: 43,
       eligible_tokens: 100,
       exact_percent: 35.0,
       modified_percent: 10.0,
-      unmatched_percent: 55.0,
+      semantic_only_percent: 12.0,
+      unmatched_percent: 43.0,
       total_percent: 100.0,
       unmatched_note:
-        'Unmatched content showed no qualifying lexical match against the compared papers; it does not prove originality.',
+        'Unmatched content showed no qualifying lexical or semantic match against the compared papers; it does not prove originality.',
     },
     source_contributions: {
       sources: [
@@ -342,14 +352,26 @@ describe('ScholarTrace V2 Features', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders ReportPage Detailed report, References coverage, Semantic review & Analytics tabs with all 6 charts', () => {
+  it('renders two-tab ReportPage (Detailed report + Analytics), Overall Content Similarity, collapsible references & all 6 charts', () => {
     render(<ReportPage report={V2_REPORT} />);
+
+    // Strictly two tabs: Detailed report and Analytics (no separate References tab)
+    const tabs = screen.getAllByRole('tab');
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]).toHaveTextContent('Detailed report');
+    expect(tabs[1]).toHaveTextContent('Analytics');
+    expect(screen.queryByRole('tab', { name: /References/i })).not.toBeInTheDocument();
+
+    // Overall content similarity & separate verified textual / semantic-only / unmatched metrics
+    expect(screen.getByTestId('overall-similarity-value')).toHaveTextContent('57.00%');
+    expect(screen.getByTestId('textual-similarity-value')).toHaveTextContent('45.0%');
+    expect(screen.getByTestId('semantic-similarity-value')).toHaveTextContent('12.0%');
+    expect(screen.getByTestId('unmatched-content-value')).toHaveTextContent('43.0%');
 
     // Coverage transparency panel renders with incomplete coverage & semantic review
     expect(screen.getByTestId('coverage-panel')).toBeInTheDocument();
     expect(screen.getByText(/openalex, arxiv, crossref/i)).toBeInTheDocument();
     expect(screen.getByTestId('semantic-review-section')).toBeInTheDocument();
-    expect(screen.getByTestId('semantic-similarity-value')).toHaveTextContent('12.0%');
 
     // Clicking a semantic highlight in the main document opens side-by-side semantic comparison
     const semMark = screen.getByTestId('semantic-highlight-sem_1');
@@ -361,18 +383,20 @@ describe('ScholarTrace V2 Features', () => {
     );
     expect(screen.getByTestId('semantic-sources-sidebar')).toBeInTheDocument();
 
-    // Switch to References tab and verify paywalled Upload PDF button
-    fireEvent.click(screen.getByRole('tab', { name: /References \(1\/2\)/i }));
+    // Unavailable references & Upload PDF live inside the collapsible section within Detailed report
+    expect(screen.queryByTestId('references-coverage-panel')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-references-drawer'));
     expect(screen.getByTestId('references-coverage-panel')).toBeInTheDocument();
     expect(screen.getByText('Paywalled / Metadata Only')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload PDF' })).toBeInTheDocument();
 
-    // Switch to Analytics tab and verify all 6 charts + separate semantic source contributions
+    // Switch to Analytics tab and verify 4-way breakdown + all 6 charts + separate semantic source contributions
     fireEvent.click(screen.getByRole('tab', { name: 'Analytics' }));
     expect(screen.getByTestId('report-analytics-view')).toBeInTheDocument();
     expect(screen.getByTestId('dist-exact-pct')).toHaveTextContent('35.00%');
     expect(screen.getByTestId('dist-modified-pct')).toHaveTextContent('10.00%');
-    expect(screen.getByTestId('dist-unmatched-pct')).toHaveTextContent('55.00%');
+    expect(screen.getByTestId('dist-semantic-pct')).toHaveTextContent('12.00%');
+    expect(screen.getByTestId('dist-unmatched-pct')).toHaveTextContent('43.00%');
     expect(screen.getByText(/does not prove originality/i)).toBeInTheDocument();
     expect(screen.getByTestId('match-distribution-chart')).toBeInTheDocument();
     expect(screen.getByTestId('reference-coverage-chart')).toBeInTheDocument();

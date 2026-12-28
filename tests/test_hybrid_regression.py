@@ -341,11 +341,28 @@ def main() -> int:
         sem_srcs9 = (rep9.get("semantic_review") or {}).get("semantic_sources") or []
         zhang_caught = any("Domain Adaptation Extreme Learning Machines" in m.get("paper_title", "") for m in sem9)
         neg_clean = not any("predetermined intervals" in m.get("query_excerpt", "") for m in sem9)
-        ok9 = zhang_caught and neg_clean and len(sem_srcs9) == 1 and rep9["summary"]["overall_similarity_percent"] == 0.0
+        s9 = rep9["summary"]
+        dist9 = (rep9.get("analytics") or {}).get("similarity_distribution") or {}
+        dist_sum9 = round(
+            dist9.get("exact_percent", 0.0)
+            + dist9.get("modified_percent", 0.0)
+            + dist9.get("semantic_only_percent", 0.0)
+            + dist9.get("unmatched_percent", 0.0),
+            2,
+        )
+        ok9 = (
+            zhang_caught
+            and neg_clean
+            and len(sem_srcs9) == 1
+            and s9["textual_similarity_percent"] == 0.0
+            and s9["semantic_only_similarity_percent"] > 0.0
+            and abs(s9["overall_content_similarity_percent"] - s9["semantic_only_similarity_percent"]) < 0.02
+            and abs(dist_sum9 - 100.0) <= 0.02
+        )
         check(
-            "Case 9 (Heavy synonym paraphrase + same-domain negative control)",
+            "Case 9 (Heavy synonym paraphrase + Overall Content Similarity + negative control)",
             ok9,
-            f"lexical={rep9['summary']['overall_similarity_percent']}%, sem_matches={len(sem9)}, sem_sources={len(sem_srcs9)}, zhang_caught={zhang_caught}, same_domain_neg_rejected={neg_clean}",
+            f"overall_content={s9['overall_content_similarity_percent']}%, textual={s9['textual_similarity_percent']}%, sem_only={s9['semantic_only_similarity_percent']}%, dist_sum={dist_sum9}%, zhang_caught={zhang_caught}, same_domain_neg_rejected={neg_clean}",
         )
         if zhang_caught: tp += 1
         else: fn += 1

@@ -233,6 +233,66 @@ static void extract_surname_from_authors_json(const cJSON *authors_arr, char *ou
     }
 }
 
+static double round2_pct(size_t num, size_t den) {
+    if (den == 0) return 0.0;
+    double raw = ((double)num / (double)den) * 100.0;
+    if (raw < 0.0) raw = 0.0;
+    if (raw > 100.0) raw = 100.0;
+    return floor(raw * 100.0 + 0.5) / 100.0;
+}
+
+/* Compute 4-way mutually exclusive percentages (exact, modified, semantic_only, unmatched) summing to 100.00% */
+static void compute_4way_distribution(
+    size_t exact_t, size_t mod_t, size_t sem_t, size_t unm_t,
+    double *out_exact, double *out_mod, double *out_sem, double *out_unm
+) {
+    size_t total = exact_t + mod_t + sem_t + unm_t;
+    if (total == 0) {
+        *out_exact = *out_mod = *out_sem = *out_unm = 0.0;
+        return;
+    }
+    size_t counts[4] = { exact_t, mod_t, sem_t, unm_t };
+    long bp[4];
+    double rem[4];
+    long sum_bp = 0;
+    for (int i = 0; i < 4; i++) {
+        double exact_bp = ((double)counts[i] * 10000.0) / (double)total;
+        bp[i] = (long)floor(exact_bp);
+        rem[i] = exact_bp - (double)bp[i];
+        sum_bp += bp[i];
+    }
+    long diff = 10000L - sum_bp;
+    while (diff > 0) {
+        int best = 0;
+        for (int i = 1; i < 4; i++) {
+            if (rem[i] > rem[best]) best = i;
+        }
+        bp[best]++;
+        rem[best] = -1.0;
+        diff--;
+    }
+    *out_exact = (double)bp[0] / 100.0;
+    *out_mod = (double)bp[1] / 100.0;
+    *out_sem = (double)bp[2] / 100.0;
+    *out_unm = (double)bp[3] / 100.0;
+}
+
+static size_t find_tok_for_char_report(const StTokenizedDoc *doc, size_t char_off, bool is_end) {
+    if (!doc || doc->token_count == 0) return 0;
+    size_t lo = 0, hi = doc->token_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (is_end) {
+            if (doc->tokens[mid].char_start < char_off) lo = mid + 1;
+            else hi = mid;
+        } else {
+            if (doc->tokens[mid].char_end <= char_off) lo = mid + 1;
+            else hi = mid;
+        }
+    }
+    return lo;
+}
+
 cJSON *st_create_and_save_report_v3(
     StRepository *repo,
     const char *submission_title,
@@ -451,7 +511,37 @@ cJSON *st_create_and_save_report_v3(
     cJSON_AddNumberToObject(summary, "cited_passage_count", (double)cited_p_cnt);
     cJSON_AddNumberToObject(summary, "uncited_passage_count", (double)uncited_p_cnt);
 
-    /* Separate semantic review & passages (enriched with citation status) */
+    /* Separate semantic review & passages (enriched with citation status) + union token coverage */
+    unsigned char *tok_cat = (query_doc->token_count > 0) ? (unsigned char *)calloc(query_doc->token_count, 1) : NULL;
+    if (tok_cat) {
+        for (size_t i = 0; i < analysis->merged_exact_count; i++) {
+            size_t s = analysis->merged_exact_intervals[i].start;
+            size_t e = analysis->merged_exact_intervals[i].end;
+            if (e > query_doc->token_count) e = query_doc->token_count;
+            for (size_t t = s; t < e; t++) {
+                if (query_doc->tokens[t].eligible) tok_cat[t] = 1;
+            }
+        }
+        for (size_t i = 0; i < analysis->additional_approx_count; i++) {
+            size_t s = analysis->additional_approx_intervals[i].start;
+            size_t e = analysis->additional_approx_intervals[i].end;
+            if (e > query_doc->token_count) e = query_doc->token_count;
+            for (size_t t = s; t < e; t++) {
+                if (query_doc->tokens[t].eligible && tok_cat[t] == 0) tok_cat[t] = 2;
+            }
+        }
+    }
+
+    size_t unique_sem_only_tokens = 0;
+    size_t sem_passage_cnt = 0;
+    size_t distinct_sem_only_sources = 0;
+    char **seen_all_docs = NULL;
+    size_t seen_all_cnt = 0;
+    for (size_t i = 0; i < analysis->ranked_source_count; i++) {
+        char **g = (char **)realloc(seen_all_docs, (seen_all_cnt + 1) * sizeof(char *));
+        if (g) { seen_all_docs = g; seen_all_docs[seen_all_cnt++] = analysis->ranked_sources[i].doc_id; }
+    }
+
     cJSON *sem_matches_copy = cJSON_CreateArray();
     if (cJSON_IsArray(semantic_matches_json)) {
         int smn = cJSON_GetArraySize(semantic_matches_json);
@@ -467,28 +557,96 @@ cJSON *st_create_and_save_report_v3(
             char sname[96] = {0};
             extract_surname_from_authors_json(jauths, sname, sizeof(sname));
             char cmarker[64] = {0};
+            size_t cs_off = cJSON_IsNumber(jcs) ? (size_t)jcs->valuedouble : 0;
+            size_t ce_off = cJSON_IsNumber(jce) ? (size_t)jce->valuedouble : 0;
             bool cited = st_detect_passage_citation(
                 query_doc->full_text, query_doc->full_text_len,
-                cJSON_IsNumber(jcs) ? (size_t)jcs->valuedouble : 0,
-                cJSON_IsNumber(jce) ? (size_t)jce->valuedouble : 0,
+                cs_off, ce_off,
                 rnum, sname, cJSON_IsNumber(jyr) ? jyr->valueint : 0,
                 cmarker, sizeof(cmarker)
             );
             cJSON_AddStringToObject(item, "citation_status", cited ? "cited" : "uncited");
             if (cited && cmarker[0]) cJSON_AddStringToObject(item, "citation_marker", cmarker);
             else cJSON_AddNullToObject(item, "citation_marker");
+
+            /* Union-deduplicated semantic-only eligible token coverage (zero double counting) */
+            size_t sem_only_here = 0;
+            if (tok_cat && ce_off > cs_off) {
+                size_t ts = find_tok_for_char_report(query_doc, cs_off, false);
+                size_t te = find_tok_for_char_report(query_doc, ce_off, true);
+                if (te > query_doc->token_count) te = query_doc->token_count;
+                for (size_t t = ts; t < te; t++) {
+                    if (query_doc->tokens[t].eligible && tok_cat[t] == 0) {
+                        tok_cat[t] = 3;
+                        unique_sem_only_tokens++;
+                        sem_only_here++;
+                    }
+                }
+            }
+            cJSON_AddNumberToObject(item, "semantic_only_token_count", (double)sem_only_here);
+
+            if (cJSON_IsString(jdoc) && jdoc->valuestring) {
+                bool seen = false;
+                for (size_t k = 0; k < seen_all_cnt; k++) {
+                    if (strcmp(seen_all_docs[k], jdoc->valuestring) == 0) { seen = true; break; }
+                }
+                if (!seen) {
+                    char **g = (char **)realloc(seen_all_docs, (seen_all_cnt + 1) * sizeof(char *));
+                    if (g) { seen_all_docs = g; seen_all_docs[seen_all_cnt++] = jdoc->valuestring; }
+                    distinct_sem_only_sources++;
+                }
+            }
+            sem_passage_cnt++;
             cJSON_AddItemToArray(sem_matches_copy, item);
         }
     }
+    free(tok_cat);
+    free(seen_all_docs);
     cJSON_AddItemToObject(root, "semantic_matches", sem_matches_copy);
+
+    /* Compute Overall Content Similarity (Exact U Modified U Qualifying Semantic-Only, zero double counting) */
+    size_t elig_toks = analysis->eligible_query_tokens;
+    size_t unique_exact_toks = analysis->unique_exact_matched_tokens;
+    size_t unique_mod_toks = analysis->unique_additional_approx_tokens;
+    size_t unique_lex_toks = unique_exact_toks + unique_mod_toks;
+    if (unique_lex_toks + unique_sem_only_tokens > elig_toks) {
+        unique_sem_only_tokens = (elig_toks > unique_lex_toks) ? (elig_toks - unique_lex_toks) : 0;
+    }
+    size_t unique_overall_toks = unique_lex_toks + unique_sem_only_tokens;
+    size_t unmatched_toks = (elig_toks > unique_overall_toks) ? (elig_toks - unique_overall_toks) : 0;
+
+    double dist_exact_pct = 0.0, dist_mod_pct = 0.0, dist_sem_pct = 0.0, dist_unm_pct = 0.0;
+    compute_4way_distribution(unique_exact_toks, unique_mod_toks, unique_sem_only_tokens, unmatched_toks,
+                              &dist_exact_pct, &dist_mod_pct, &dist_sem_pct, &dist_unm_pct);
+
+    double textual_sim_pct = analysis->overall_similarity_percent;
+    double sem_only_pct = round2_pct(unique_sem_only_tokens, elig_toks);
+    double overall_content_pct = round2_pct(unique_overall_toks, elig_toks);
+    size_t total_distinct_sources = analysis->ranked_source_count + distinct_sem_only_sources;
+
+    /* Update summary with unified Overall Content Similarity while retaining exact/modified/textual/semantic-only separately */
+    cJSON_ReplaceItemInObjectCaseSensitive(summary, "overall_similarity_percent", cJSON_CreateNumber(overall_content_pct));
+    cJSON_AddNumberToObject(summary, "overall_content_similarity_percent", overall_content_pct);
+    cJSON_AddNumberToObject(summary, "textual_similarity_percent", textual_sim_pct);
+    cJSON_AddNumberToObject(summary, "semantic_only_similarity_percent", sem_only_pct);
+    cJSON_AddNumberToObject(summary, "unmatched_content_percent", dist_unm_pct);
+    cJSON_AddNumberToObject(summary, "unique_lexical_matched_tokens", (double)unique_lex_toks);
+    cJSON_AddNumberToObject(summary, "unique_semantic_only_tokens", (double)unique_sem_only_tokens);
+    cJSON_AddNumberToObject(summary, "unmatched_tokens", (double)unmatched_toks);
+    cJSON_ReplaceItemInObjectCaseSensitive(summary, "unique_total_matched_tokens", cJSON_CreateNumber((double)unique_overall_toks));
+    cJSON_AddNumberToObject(summary, "total_matching_sources_count", (double)total_distinct_sources);
+    cJSON_ReplaceItemInObjectCaseSensitive(
+        summary, "formula",
+        cJSON_CreateString("unique_matched_eligible_tokens(exact U modified U qualifying_semantic_only) / total_eligible_query_tokens * 100")
+    );
 
     if (cJSON_IsObject(semantic_review_json)) {
         cJSON *sr_copy = cJSON_Duplicate(semantic_review_json, true);
+        cJSON_ReplaceItemInObjectCaseSensitive(sr_copy, "semantic_similarity_percent", cJSON_CreateNumber(sem_only_pct));
+        cJSON_AddNumberToObject(sr_copy, "unique_semantic_only_tokens", (double)unique_sem_only_tokens);
         cJSON_AddItemToObject(root, "semantic_review", sr_copy);
-        const cJSON *spct = cJSON_GetObjectItemCaseSensitive(sr_copy, "semantic_similarity_percent");
-        const cJSON *smcnt = cJSON_GetObjectItemCaseSensitive(sr_copy, "semantic_match_count");
-        cJSON_AddNumberToObject(summary, "semantic_relatedness_percent", cJSON_IsNumber(spct) ? spct->valuedouble : 0.0);
-        cJSON_AddNumberToObject(summary, "semantic_passage_count", cJSON_IsNumber(smcnt) ? smcnt->valuedouble : 0.0);
+        cJSON_AddNumberToObject(summary, "semantic_relatedness_percent", sem_only_pct);
+        cJSON_AddNumberToObject(summary, "semantic_passage_count", (double)sem_passage_cnt);
     } else {
         cJSON *sr = cJSON_AddObjectToObject(root, "semantic_review");
         cJSON_AddStringToObject(sr, "embedding_backend", "not_run");
@@ -498,11 +656,13 @@ cJSON *st_create_and_save_report_v3(
         cJSON_AddNumberToObject(sr, "paraphrase_candidate_count", 0);
         cJSON_AddNumberToObject(sr, "semantic_related_count", 0);
         cJSON_AddNumberToObject(sr, "semantic_similarity_percent", 0.0);
+        cJSON_AddNumberToObject(sr, "unique_semantic_only_tokens", 0);
         cJSON_AddNumberToObject(sr, "max_cosine_similarity", 0.0);
         cJSON_AddNumberToObject(sr, "avg_cosine_similarity", 0.0);
+        cJSON_AddArrayToObject(sr, "semantic_sources");
         cJSON_AddStringToObject(
             sr, "review_note",
-            "Semantic relatedness is reported separately from lexical textual similarity for human academic review."
+            "Semantic relatedness is reported alongside verified textual overlap for human academic review."
         );
         cJSON_AddNumberToObject(summary, "semantic_relatedness_percent", 0.0);
         cJSON_AddNumberToObject(summary, "semantic_passage_count", 0.0);
@@ -541,17 +701,40 @@ cJSON *st_create_and_save_report_v3(
     );
     free(pmeta);
 
-    /* Attach real report & document content analytics */
+    /* Attach real report & document content analytics (4-way mutually exclusive distribution) */
     cJSON *analytics_json = st_build_report_analytics_json(query_doc, analysis, ranked_arr, passages_arr);
     if (analytics_json) {
-        /* Add exact-vs-modified + cited-vs-uncited breakdown for dashboard chart */
+        cJSON *dist_obj = cJSON_GetObjectItemCaseSensitive(analytics_json, "similarity_distribution");
+        if (cJSON_IsObject(dist_obj)) {
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "exact_tokens", cJSON_CreateNumber((double)unique_exact_toks));
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "modified_tokens", cJSON_CreateNumber((double)unique_mod_toks));
+            cJSON_AddNumberToObject(dist_obj, "semantic_only_tokens", (double)unique_sem_only_tokens);
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "unmatched_tokens", cJSON_CreateNumber((double)unmatched_toks));
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "exact_percent", cJSON_CreateNumber(dist_exact_pct));
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "modified_percent", cJSON_CreateNumber(dist_mod_pct));
+            cJSON_AddNumberToObject(dist_obj, "semantic_only_percent", dist_sem_pct);
+            cJSON_ReplaceItemInObjectCaseSensitive(dist_obj, "unmatched_percent", cJSON_CreateNumber(dist_unm_pct));
+            cJSON_ReplaceItemInObjectCaseSensitive(
+                dist_obj, "total_percent",
+                cJSON_CreateNumber(floor((dist_exact_pct + dist_mod_pct + dist_sem_pct + dist_unm_pct) * 100.0 + 0.5) / 100.0)
+            );
+            cJSON_ReplaceItemInObjectCaseSensitive(
+                dist_obj, "unmatched_note",
+                cJSON_CreateString(
+                    "Unmatched content showed no qualifying exact, modified, or semantic match against compared papers; it does not prove originality."
+                )
+            );
+        }
+        /* Add exact/modified/semantic-only + cited-vs-uncited breakdown for dashboard chart */
         cJSON *mtd = cJSON_AddObjectToObject(analytics_json, "match_type_distribution");
         cJSON_AddNumberToObject(mtd, "exact_passages", (double)exact_p_cnt);
         cJSON_AddNumberToObject(mtd, "modified_passages", (double)mod_p_cnt);
+        cJSON_AddNumberToObject(mtd, "semantic_passages", (double)sem_passage_cnt);
         cJSON_AddNumberToObject(mtd, "cited_passages", (double)cited_p_cnt);
         cJSON_AddNumberToObject(mtd, "uncited_passages", (double)uncited_p_cnt);
-        cJSON_AddNumberToObject(mtd, "exact_words", (double)analysis->unique_exact_matched_tokens);
-        cJSON_AddNumberToObject(mtd, "modified_words", (double)analysis->unique_additional_approx_tokens);
+        cJSON_AddNumberToObject(mtd, "exact_words", (double)unique_exact_toks);
+        cJSON_AddNumberToObject(mtd, "modified_words", (double)unique_mod_toks);
+        cJSON_AddNumberToObject(mtd, "semantic_only_words", (double)unique_sem_only_tokens);
         cJSON_AddItemToObject(root, "analytics", analytics_json);
     }
 
@@ -588,10 +771,10 @@ cJSON *st_create_and_save_report_v3(
             report_id,
             submission_title,
             submission_format,
-            analysis->overall_similarity_percent,
+            overall_content_pct,
             analysis->exact_similarity_percent,
             analysis->additional_approx_similarity_percent,
-            analysis->ranked_source_count,
+            total_distinct_sources,
             created_at,
             serialized
         );
