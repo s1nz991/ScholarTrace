@@ -1039,7 +1039,12 @@ def run_hybrid_nlp(payload: Dict[str, Any]) -> Dict[str, Any]:
                 q_term_freq[w] += 1
     top_terms = [w for w, _ in q_term_freq.most_common(30)]
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    from pathlib import Path
+    try:
+        ro_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=10.0)
+    except Exception:
+        conn = sqlite3.connect(db_path, timeout=10.0)
     try:
         candidates = select_candidate_papers(conn, cited_doc_ids, priority_doc_ids, top_terms, max_candidates)
     finally:

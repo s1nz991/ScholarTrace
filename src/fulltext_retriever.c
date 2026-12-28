@@ -3,18 +3,16 @@
 #include "st_fulltext_retriever.h"
 #include "st_doc_parser.h"
 #include "st_http_client.h"
+#include "st_platform.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
 
 static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    return st_monotonic_ms_f64();
 }
 
 static void set_outcome(StRetrieveOutcome *o, const char *status, const char *msg) {

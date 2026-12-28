@@ -1,27 +1,29 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_http_client.h"
+#include "st_platform.h"
 #include "st_types.h"
 
-#include <arpa/inet.h>
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
+#include <time.h>
+
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <dirent.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 /* ============================================================================
  * 1. Pure ISO C17 SHA-256 (FIPS 180-4) for Content Checksums & Cache Keys
@@ -347,6 +349,7 @@ int st_validate_external_url(const char *url, bool check_dns, char *err_buf, siz
     }
 
     /* Reject raw IP literals pointing to private/loopback networks */
+    st_net_init_once();
     struct in_addr ip4;
     if (inet_pton(AF_INET, host, &ip4) == 1) {
         if (is_private_ipv4(ntohl(ip4.s_addr))) {
@@ -409,7 +412,7 @@ typedef struct {
     long long last_req_ms;
 } StRateSlot;
 
-static pthread_mutex_t g_rate_mutex = PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_rate_mutex = ST_MUTEX_INITIALIZER;
 static StRateSlot g_rate_slots[] = {
     { "openalex",         150,  0 },
     { "crossref",         200,  0 },
@@ -422,17 +425,14 @@ static StRateSlot g_rate_slots[] = {
 };
 
 static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    return st_monotonic_ms();
 }
 
 static bool sleep_cancellable_ms(long ms, const volatile int *cancel_flag) {
     long elapsed = 0;
-    struct timespec step = { 0, 25000000L }; /* 25 ms */
     while (elapsed < ms) {
         if (cancel_flag && *cancel_flag) return false;
-        nanosleep(&step, NULL);
+        st_sleep_ms(25);
         elapsed += 25;
     }
     return !(cancel_flag && *cancel_flag);
@@ -442,7 +442,7 @@ static bool throttle_provider(const char *provider_key, const volatile int *canc
     if (!provider_key || !*provider_key) return true;
     long wait_ms = 0;
 
-    pthread_mutex_lock(&g_rate_mutex);
+    st_mutex_lock(&g_rate_mutex);
     long long now = mono_ms();
     size_t n = sizeof(g_rate_slots) / sizeof(g_rate_slots[0]);
     for (size_t i = 0; i < n; i++) {
@@ -457,7 +457,7 @@ static bool throttle_provider(const char *provider_key, const volatile int *canc
             break;
         }
     }
-    pthread_mutex_unlock(&g_rate_mutex);
+    st_mutex_unlock(&g_rate_mutex);
 
     if (wait_ms > 0) {
         return sleep_cancellable_ms(wait_ms, cancel_flag);
@@ -562,22 +562,17 @@ static int run_curl_single_hop(
     *out_timed_out = false;
     *out_cancelled = false;
 
-    char body_path[] = "/tmp/st_http_body_XXXXXX";
-    char hdr_path[] = "/tmp/st_http_hdr_XXXXXX";
-    int bfd = mkstemp(body_path);
-    if (bfd < 0) {
+    char body_path[512];
+    char hdr_path[512];
+    if (st_create_temp_file("stb", body_path, sizeof(body_path)) != 0) {
         set_err(err_buf, err_sz, "Failed creating temp file for HTTP response.");
         return -1;
     }
-    close(bfd);
-
-    int hfd = mkstemp(hdr_path);
-    if (hfd < 0) {
-        unlink(body_path);
+    if (st_create_temp_file("sth", hdr_path, sizeof(hdr_path)) != 0) {
+        st_unlink_file(body_path);
         set_err(err_buf, err_sz, "Failed creating temp file for HTTP headers.");
         return -1;
     }
-    close(hfd);
 
     char max_str[32];
     char timeout_str[16];
@@ -588,44 +583,54 @@ static int run_curl_single_hop(
     snprintf(timeout_str, sizeof(timeout_str), "%d", eff_timeout);
     snprintf(conn_str, sizeof(conn_str), "%d", conn_timeout);
 
+    const char *argv[28];
+    int argc = 0;
+#ifdef _WIN32
+    argv[argc++] = "curl.exe";
+#else
+    argv[argc++] = "curl";
+#endif
+    argv[argc++] = "-sS";
+    argv[argc++] = "--proto";
+    argv[argc++] = "=https";
+    argv[argc++] = "--max-redirs";
+    argv[argc++] = "0";
+    argv[argc++] = "--connect-timeout";
+    argv[argc++] = conn_str;
+    argv[argc++] = "--max-time";
+    argv[argc++] = timeout_str;
+    argv[argc++] = "--max-filesize";
+    argv[argc++] = max_str;
+    argv[argc++] = "-A";
+    argv[argc++] = user_agent;
+    if (extra_header && *extra_header) {
+        argv[argc++] = "-H";
+        argv[argc++] = extra_header;
+    }
+    argv[argc++] = "-D";
+    argv[argc++] = hdr_path;
+    argv[argc++] = "-o";
+    argv[argc++] = body_path;
+    argv[argc++] = "--";
+    argv[argc++] = url;
+    argv[argc] = NULL;
+
+    int exit_code = -1;
+#ifdef _WIN32
+    int prc = st_win32_run_process(argv, NULL, NULL, eff_timeout + 3, cancel_flag,
+                                   &exit_code, out_timed_out, out_cancelled);
+    (void)prc;
+#else
     pid_t pid = fork();
     if (pid < 0) {
-        unlink(body_path);
-        unlink(hdr_path);
+        st_unlink_file(body_path);
+        st_unlink_file(hdr_path);
         set_err(err_buf, err_sz, "Failed to fork curl subprocess.");
         return -1;
     }
 
     if (pid == 0) {
         /* Child process: invoke curl directly via execvp (zero shell interpretation) */
-        const char *argv[28];
-        int argc = 0;
-        argv[argc++] = "curl";
-        argv[argc++] = "-sS";
-        argv[argc++] = "--proto";
-        argv[argc++] = "=https";
-        argv[argc++] = "--max-redirs";
-        argv[argc++] = "0";
-        argv[argc++] = "--connect-timeout";
-        argv[argc++] = conn_str;
-        argv[argc++] = "--max-time";
-        argv[argc++] = timeout_str;
-        argv[argc++] = "--max-filesize";
-        argv[argc++] = max_str;
-        argv[argc++] = "-A";
-        argv[argc++] = user_agent;
-        if (extra_header && *extra_header) {
-            argv[argc++] = "-H";
-            argv[argc++] = extra_header;
-        }
-        argv[argc++] = "-D";
-        argv[argc++] = hdr_path;
-        argv[argc++] = "-o";
-        argv[argc++] = body_path;
-        argv[argc++] = "--";
-        argv[argc++] = url;
-        argv[argc] = NULL;
-
         execvp("curl", (char *const *)argv);
         _exit(127);
     }
@@ -635,7 +640,6 @@ static int run_curl_single_hop(
     long long hard_limit_ms = (long long)(eff_timeout + 3) * 1000LL;
     int status = 0;
     bool exited = false;
-    struct timespec poll_ts = { 0, 25000000L }; /* 25 ms */
 
     while (!exited) {
         pid_t r = waitpid(pid, &status, WNOHANG);
@@ -650,7 +654,7 @@ static int run_curl_single_hop(
         if (cancel_flag && *cancel_flag) {
             *out_cancelled = true;
             kill(pid, SIGTERM);
-            nanosleep(&poll_ts, NULL);
+            st_sleep_ms(25);
             if (waitpid(pid, &status, WNOHANG) == 0) {
                 kill(pid, SIGKILL);
                 waitpid(pid, &status, 0);
@@ -660,46 +664,47 @@ static int run_curl_single_hop(
         if (mono_ms() - start_ms > hard_limit_ms) {
             *out_timed_out = true;
             kill(pid, SIGTERM);
-            nanosleep(&poll_ts, NULL);
+            st_sleep_ms(25);
             if (waitpid(pid, &status, WNOHANG) == 0) {
                 kill(pid, SIGKILL);
                 waitpid(pid, &status, 0);
             }
             break;
         }
-        nanosleep(&poll_ts, NULL);
+        st_sleep_ms(25);
     }
+    exit_code = (exited && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+#endif
 
     if (*out_cancelled) {
-        unlink(body_path);
-        unlink(hdr_path);
+        st_unlink_file(body_path);
+        st_unlink_file(hdr_path);
         set_err(err_buf, err_sz, "Request cancelled.");
         return -1;
     }
     if (*out_timed_out) {
-        unlink(body_path);
-        unlink(hdr_path);
+        st_unlink_file(body_path);
+        st_unlink_file(hdr_path);
         set_err(err_buf, err_sz, "External request timed out.");
         return -1;
     }
 
-    int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     parse_headers_file(hdr_path, out_status, out_ct, ct_sz, out_location, loc_sz, out_retry_after);
-    unlink(hdr_path);
+    st_unlink_file(hdr_path);
 
     if (exit_code == 28) {
         *out_timed_out = true;
-        unlink(body_path);
+        st_unlink_file(body_path);
         set_err(err_buf, err_sz, "External request timed out.");
         return -1;
     }
     if (exit_code == 63) {
-        unlink(body_path);
+        st_unlink_file(body_path);
         set_err(err_buf, err_sz, "Remote file exceeded configured maximum download size.");
         return -1;
     }
     if (exit_code != 0 && *out_status == 0) {
-        unlink(body_path);
+        st_unlink_file(body_path);
         set_err(err_buf, err_sz, "Network request failed (provider unreachable or TLS error).");
         return -1;
     }
@@ -719,13 +724,13 @@ static int run_curl_single_hop(
             }
         } else if (sz > (long)max_bytes) {
             fclose(fp);
-            unlink(body_path);
+            st_unlink_file(body_path);
             set_err(err_buf, err_sz, "Downloaded payload exceeded maximum allowed size.");
             return -1;
         }
         fclose(fp);
     }
-    unlink(body_path);
+    st_unlink_file(body_path);
     return 0;
 }
 
@@ -896,9 +901,26 @@ void st_http_response_free(StHttpResponse *resp) {
 
 size_t st_dir_disk_usage_bytes(const char *dir_path) {
     if (!dir_path || !*dir_path) return 0;
+    size_t total = 0;
+#ifdef _WIN32
+    char pattern[1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*", dir_path);
+    WIN32_FIND_DATAA ffd;
+    HANDLE hFind = FindFirstFileA(pattern, &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (ffd.cFileName[0] == '.') continue;
+        if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            ULARGE_INTEGER sz;
+            sz.LowPart = ffd.nFileSizeLow;
+            sz.HighPart = ffd.nFileSizeHigh;
+            total += (size_t)sz.QuadPart;
+        }
+    } while (FindNextFileA(hFind, &ffd));
+    FindClose(hFind);
+#else
     DIR *d = opendir(dir_path);
     if (!d) return 0;
-    size_t total = 0;
     struct dirent *ent;
     char full[1024];
     while ((ent = readdir(d)) != NULL) {
@@ -910,5 +932,6 @@ size_t st_dir_disk_usage_bytes(const char *dir_path) {
         }
     }
     closedir(d);
+#endif
     return total;
 }

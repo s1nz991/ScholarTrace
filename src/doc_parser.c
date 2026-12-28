@@ -1,18 +1,21 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "st_doc_parser.h"
+#include "st_platform.h"
 #include "miniz.h"
 
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define MIN_ALNUM_CHARS 10
 
@@ -107,6 +110,7 @@ static int add_page(StParsedDoc *doc, int page_num, const char *text, size_t len
     return 0;
 }
 
+#ifndef _WIN32
 /* Read all bytes from a file descriptor into a heap buffer. */
 static char *read_all_fd(int fd, size_t *out_len) {
     size_t cap = 8192;
@@ -137,6 +141,59 @@ static char *read_all_fd(int fd, size_t *out_len) {
     if (out_len) *out_len = len;
     return buf;
 }
+#else
+static char *read_file_text_heap(const char *path, size_t *out_len) {
+    if (out_len) *out_len = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return NULL; }
+    rewind(fp);
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = (sz > 0) ? fread(buf, 1, (size_t)sz, fp) : 0;
+    fclose(fp);
+    buf[nr] = '\0';
+    if (out_len) *out_len = nr;
+    return buf;
+}
+
+static void resolve_win_pdftotext(char *out_buf, size_t out_sz) {
+    struct stat st;
+    const char *env_bin = getenv("SCHOLARTRACE_PDFTOTEXT");
+    if (env_bin && *env_bin && stat(env_bin, &st) == 0) {
+        snprintf(out_buf, out_sz, "%s", env_bin);
+        return;
+    }
+    const char *candidates[] = {
+        ".tools\\poppler\\Library\\bin\\pdftotext.exe",
+        ".tools\\poppler\\bin\\pdftotext.exe",
+        NULL
+    };
+    for (int i = 0; candidates[i]; i++) {
+        if (stat(candidates[i], &st) == 0) {
+            snprintf(out_buf, out_sz, "%s", candidates[i]);
+            return;
+        }
+    }
+    snprintf(out_buf, out_sz, "pdftotext.exe");
+}
+
+static void resolve_win_python(char *out_buf, size_t out_sz) {
+    struct stat st;
+    const char *env_py = getenv("SCHOLARTRACE_PYTHON");
+    if (env_py && *env_py && stat(env_py, &st) == 0) {
+        snprintf(out_buf, out_sz, "%s", env_py);
+        return;
+    }
+    if (stat(".semantic-venv\\Scripts\\python.exe", &st) == 0) {
+        snprintf(out_buf, out_sz, ".semantic-venv\\Scripts\\python.exe");
+        return;
+    }
+    snprintf(out_buf, out_sz, "python.exe");
+}
+#endif
 
 static bool has_pdf_header(const unsigned char *bytes, size_t len) {
     size_t lim = (len < 1024) ? len : 1024;
@@ -162,26 +219,84 @@ static int parse_pdf_bytes(
         return -1;
     }
 
-    char tmp_path[] = "/tmp/scholartrace_pdf_XXXXXX";
-    int tmp_fd = mkstemp(tmp_path);
-    if (tmp_fd < 0) {
+    size_t text_len = 0;
+    char *extracted = NULL;
+    char *stderr_text = NULL;
+    int code = -1;
+
+#ifdef _WIN32
+    char tmp_path[MAX_PATH], out_path[MAX_PATH], err_path[MAX_PATH];
+    if (st_create_temp_file("stp", tmp_path, sizeof(tmp_path)) != 0 ||
+        st_create_temp_file("sto", out_path, sizeof(out_path)) != 0 ||
+        st_create_temp_file("ste", err_path, sizeof(err_path)) != 0) {
+        set_err(err_buf, err_sz, "Failed to create temporary files for PDF extraction.");
+        return -1;
+    }
+    FILE *tfp = fopen(tmp_path, "wb");
+    if (!tfp || fwrite(bytes, 1, len, tfp) != len) {
+        if (tfp) fclose(tfp);
+        remove(tmp_path); remove(out_path); remove(err_path);
+        set_err(err_buf, err_sz, "Failed writing temporary PDF file.");
+        return -1;
+    }
+    fclose(tfp);
+
+    char pdftotext_bin[512];
+    resolve_win_pdftotext(pdftotext_bin, sizeof(pdftotext_bin));
+    const char *p_argv[] = { pdftotext_bin, "-enc", "UTF-8", tmp_path, out_path, NULL };
+    bool timed_out = false, cancelled = false;
+    int prc = st_win32_run_process(p_argv, NULL, err_path, 45, NULL, &code, &timed_out, &cancelled);
+
+    /* Automatic Python pypdf fallback if Poppler pdftotext is not installed on Windows */
+    if (prc != 0 && code == 127) {
+        struct stat sst;
+        if (stat("scripts/pdf_extract_fallback.py", &sst) == 0) {
+            char py_bin[512];
+            resolve_win_python(py_bin, sizeof(py_bin));
+            const char *py_argv[] = { py_bin, "scripts/pdf_extract_fallback.py", tmp_path, out_path, NULL };
+            prc = st_win32_run_process(py_argv, NULL, err_path, 45, NULL, &code, &timed_out, &cancelled);
+        }
+    }
+
+    size_t stderr_len = 0;
+    stderr_text = read_file_text_heap(err_path, &stderr_len);
+    if (prc == 0 && code == 0) {
+        extracted = read_file_text_heap(out_path, &text_len);
+    }
+    remove(tmp_path);
+    remove(out_path);
+    remove(err_path);
+
+    if (prc != 0 || code != 0) {
+        if (code == 127) {
+            set_err(err_buf, err_sz,
+                    "Poppler 'pdftotext' was not found on PATH (and Python pypdf fallback was unavailable). Run setup-windows.bat.");
+        } else if (stderr_text && (strstr(stderr_text, "password") || strstr(stderr_text, "encrypt") ||
+                                   strstr(stderr_text, "Encrypted") || strstr(stderr_text, "Incorrect password") || code == 3)) {
+            set_err(err_buf, err_sz,
+                    "Encrypted or password-protected PDF files are not supported. Please provide an unlocked PDF.");
+        } else {
+            set_err(err_buf, err_sz, "Malformed or unreadable PDF file (PDF extraction failed).");
+        }
+        free(extracted);
+        free(stderr_text);
+        return -1;
+    }
+    free(stderr_text);
+#else
+    char tmp_path[512];
+    if (st_create_temp_file("scholartrace_pdf", tmp_path, sizeof(tmp_path)) != 0) {
         set_err(err_buf, err_sz, "Failed to create temporary file for PDF extraction.");
         return -1;
     }
-
-    size_t written = 0;
-    while (written < len) {
-        ssize_t w = write(tmp_fd, bytes + written, len - written);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            close(tmp_fd);
-            unlink(tmp_path);
-            set_err(err_buf, err_sz, "Failed writing temporary PDF file.");
-            return -1;
-        }
-        written += (size_t)w;
+    FILE *tfp = fopen(tmp_path, "wb");
+    if (!tfp || fwrite(bytes, 1, len, tfp) != len) {
+        if (tfp) fclose(tfp);
+        unlink(tmp_path);
+        set_err(err_buf, err_sz, "Failed writing temporary PDF file.");
+        return -1;
     }
-    close(tmp_fd);
+    fclose(tfp);
 
     int out_pipe[2];
     int err_pipe[2];
@@ -233,10 +348,9 @@ static int parse_pdf_bytes(
     close(out_pipe[1]);
     close(err_pipe[1]);
 
-    size_t text_len = 0;
-    char *extracted = read_all_fd(out_pipe[0], &text_len);
+    extracted = read_all_fd(out_pipe[0], &text_len);
     size_t stderr_len = 0;
-    char *stderr_text = read_all_fd(err_pipe[0], &stderr_len);
+    stderr_text = read_all_fd(err_pipe[0], &stderr_len);
     close(out_pipe[0]);
     close(err_pipe[0]);
 
@@ -245,7 +359,7 @@ static int parse_pdf_bytes(
     unlink(tmp_path);
 
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
         if (code == 127) {
             set_err(err_buf, err_sz, "Poppler 'pdftotext' binary was not found on PATH.");
         } else if (stderr_text && (strstr(stderr_text, "password") || strstr(stderr_text, "encrypt") ||
@@ -260,6 +374,7 @@ static int parse_pdf_bytes(
         return -1;
     }
     free(stderr_text);
+#endif
 
     if (!extracted || count_alnum(extracted, text_len) < MIN_ALNUM_CHARS) {
         free(extracted);

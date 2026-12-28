@@ -1,0 +1,151 @@
+name: ScholarTrace Cross-Platform CI (Ubuntu & Windows)
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ubuntu-build-and-test:
+    name: Ubuntu (GCC C17 + FastEmbed + Frontend)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system dependencies (Poppler, curl, build-essential)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential poppler-utils curl python3 python3-venv
+
+      - name: Build C17 backend & run 27 C17 tests
+        run: |
+          make clean
+          make all
+          make test
+
+      - name: Set up Python .semantic-venv with FastEmbed (BAAI/bge-small-en-v1.5)
+        run: |
+          python3 -m venv .semantic-venv
+          .semantic-venv/bin/pip install --upgrade pip
+          .semantic-venv/bin/pip install fastembed numpy pypdf
+
+      - name: Run controlled hybrid regression suite (9/9)
+        run: .semantic-venv/bin/python tests/test_hybrid_regression.py
+
+      - name: Run cross-platform parity & live server E2E suite
+        run: .semantic-venv/bin/python tests/test_cross_platform_parity.py
+
+      - name: Set up Node.js & run frontend unit tests + build check
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test and build frontend
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
+  windows-build-and-test:
+    name: Windows 10/11 Native (MSYS2 UCRT64 C17 + FastEmbed + Launcher)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 UCRT64 GCC + Poppler
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-poppler
+            make
+
+      - name: Build native scholartrace.exe & run 27 C17 tests on Windows
+        shell: msys2 {0}
+        run: |
+          make clean
+          make WIN32=1 all
+          make WIN32=1 test
+
+      - name: Set up Python 3.11 & install FastEmbed + pypdf into .semantic-venv
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Create .semantic-venv with FastEmbed
+        run: |
+          python -m venv .semantic-venv
+          .\.semantic-venv\Scripts\python.exe -m pip install --upgrade pip
+          .\.semantic-venv\Scripts\python.exe -m pip install fastembed numpy pypdf
+
+      - name: Run controlled hybrid regression suite natively on Windows (9/9)
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          .\.semantic-venv\Scripts\python.exe tests/test_hybrid_regression.py
+
+      - name: Run cross-platform parity & live Windows HTTP server E2E suite
+        run: |
+          $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
+          .\.semantic-venv\Scripts\python.exe tests/test_cross_platform_parity.py
+
+      - name: Verify Windows launch.bat lifecycle (--backend-only, --status, --stop)
+        run: |
+          $env:SCHOLARTRACE_PORT = "18088"
+          cmd /c launch.bat --backend-only
+          if ($LASTEXITCODE -ne 0) { throw "launch.bat --backend-only failed" }
+          cmd /c launch.bat --status
+          if ($LASTEXITCODE -ne 0) { throw "launch.bat --status failed" }
+          cmd /c launch.bat --stop
+          if ($LASTEXITCODE -ne 0) { throw "launch.bat --stop failed" }
+
+      - name: Set up Node.js & run frontend unit tests on Windows
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test frontend on Windows
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend test
+
+      - name: Package runnable ScholarTrace-Windows-x64.zip release bundle
+        run: |
+          $stage = "release-stage\ScholarTrace-Windows-x64"
+          New-Item -ItemType Directory -Force -Path "$stage\data\papers", "$stage\data\uploads" | Out-Null
+          Copy-Item "scholartrace.exe", "launch.bat", "setup-windows.bat", ".env.example", "README.md" -Destination $stage
+          Copy-Item "web", "scripts", "assets" -Destination $stage -Recurse
+          Copy-Item "data\papers\.gitkeep" -Destination "$stage\data\papers\" -ErrorAction SilentlyContinue
+          Copy-Item "data\uploads\.gitkeep" -Destination "$stage\data\uploads\" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$stage\*" -DestinationPath "ScholarTrace-Windows-x64.zip" -Force
+          Get-Item "ScholarTrace-Windows-x64.zip"
+
+      - name: Upload ScholarTrace-Windows-x64.zip build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScholarTrace-Windows-x64
+          path: ScholarTrace-Windows-x64.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release with Windows ZIP (on version tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ScholarTrace-Windows-x64.zip
+          generate_release_notes: true

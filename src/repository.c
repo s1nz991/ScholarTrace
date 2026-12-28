@@ -3,6 +3,7 @@
 #include "st_repository.h"
 #include "st_http_client.h"
 #include "st_merge_sort.h"
+#include "st_platform.h"
 #include "st_rolling_hash.h"
 #include "st_winnowing.h"
 #include "sqlite3.h"
@@ -11,16 +12,12 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
 
 struct StRepository {
     sqlite3 *db;
@@ -35,7 +32,7 @@ struct StRepository {
     size_t tokenized_loaded_count;
     size_t tokenized_lru_cap;
     uint64_t lru_clock;
-    pthread_mutex_t lock;
+    st_mutex_t lock;
 };
 
 static void set_err(char *buf, size_t sz, const char *msg) {
@@ -47,19 +44,27 @@ static void mkdir_p(const char *path) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", path);
     size_t len = strlen(tmp);
-    while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    while (len > 1 && st_is_path_sep(tmp[len - 1])) {
+        if (len == 3 && tmp[1] == ':') break; /* Preserve Windows drive root e.g. C:\ */
+        tmp[--len] = '\0';
+    }
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (st_is_path_sep(*p)) {
+            if (p == tmp + 2 && tmp[1] == ':') continue;
+            char saved = *p;
             *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
+            st_mkdir_one(tmp);
+            *p = saved;
         }
     }
-    mkdir(tmp, 0755);
+    st_mkdir_one(tmp);
 }
 
 static void ensure_parent_dir(const char *filepath) {
-    const char *slash = strrchr(filepath, '/');
+    const char *slash = NULL;
+    for (const char *p = filepath; *p; p++) {
+        if (st_is_path_sep(*p)) slash = p;
+    }
     if (!slash) return;
     size_t dlen = (size_t)(slash - filepath);
     if (dlen == 0 || dlen >= 500) return;
@@ -72,15 +77,13 @@ static void ensure_parent_dir(const char *filepath) {
 static void format_utc_iso8601(char *buf, size_t sz) {
     time_t now = time(NULL);
     struct tm tm_utc;
-    gmtime_r(&now, &tm_utc);
+    st_gmtime_utc(&now, &tm_utc);
     strftime(buf, sz, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
 }
 
 static void generate_id(const char *prefix, char *buf, size_t sz) {
     static unsigned int seq = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t r = ((uint64_t)ts.tv_sec << 20) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 12) ^ (++seq);
+    uint64_t r = st_realtime_entropy_u64() ^ ((uint64_t)st_getpid() << 12) ^ (++seq);
     snprintf(buf, sz, "%s_%012" PRIx64, prefix, r & UINT64_C(0xFFFFFFFFFFFF));
 }
 
@@ -260,7 +263,70 @@ static int ensure_column(sqlite3 *db, const char *table_name, const char *col_na
     return 0;
 }
 
-static int run_migrations_v2(sqlite3 *db, char *err_buf, size_t err_sz) {
+static bool schema_has_migration_version(sqlite3 *db, int version) {
+    sqlite3_stmt *st = NULL;
+    bool has = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM schema_migrations WHERE version = ? LIMIT 1;", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_int(st, 1, version);
+        if (sqlite3_step(st) == SQLITE_ROW) has = true;
+        sqlite3_finalize(st);
+    }
+    return has;
+}
+
+static bool db_has_existing_rows(sqlite3 *db) {
+    sqlite3_stmt *st = NULL;
+    bool has = false;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM papers LIMIT 1;", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) has = true;
+        sqlite3_finalize(st);
+    }
+    if (!has && sqlite3_prepare_v2(db, "SELECT 1 FROM reports LIMIT 1;", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW) has = true;
+        sqlite3_finalize(st);
+    }
+    return has;
+}
+
+/* Create a timestamped binary backup before running pending schema migrations on an existing DB. */
+static void backup_db_before_migration(sqlite3 *db, const char *db_path) {
+    if (!db || !db_path || !*db_path || strcmp(db_path, ":memory:") == 0) return;
+    if (schema_has_migration_version(db, 3)) return; /* Already at latest schema */
+    if (!db_has_existing_rows(db)) return;           /* Fresh empty database; nothing to back up */
+
+    struct stat st;
+    if (stat(db_path, &st) != 0 || st.st_size <= 0) return;
+
+    sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+
+    time_t now = time(NULL);
+    struct tm tm_utc;
+    st_gmtime_utc(&now, &tm_utc);
+    char stamp[32];
+    strftime(stamp, sizeof(stamp), "%Y%m%d_%H%M%S", &tm_utc);
+
+    char bak_path[640];
+    snprintf(bak_path, sizeof(bak_path), "%s.pre_migration_%s.bak", db_path, stamp);
+
+    FILE *src = fopen(db_path, "rb");
+    if (!src) return;
+    FILE *dst = fopen(bak_path, "wb");
+    if (!dst) {
+        fclose(src);
+        return;
+    }
+    unsigned char buf[16384];
+    size_t nr;
+    while ((nr = fread(buf, 1, sizeof(buf), src)) > 0) {
+        if (fwrite(buf, 1, nr, dst) != nr) break;
+    }
+    fclose(dst);
+    fclose(src);
+}
+
+static int run_migrations_v2(sqlite3 *db, const char *db_path, char *err_buf, size_t err_sz) {
+    backup_db_before_migration(db, db_path);
+
     const char *meta_ddl =
         "CREATE TABLE IF NOT EXISTS schema_migrations ("
         "  version INTEGER PRIMARY KEY,"
@@ -441,10 +507,18 @@ static int run_migrations_v2(sqlite3 *db, char *err_buf, size_t err_sz) {
         sqlite3_step(mstmt);
         sqlite3_finalize(mstmt);
     }
+    if (sqlite3_prepare_v2(
+            db,
+            "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (3, '003_v3_ref_cache_and_portability', ?);",
+            -1, &mstmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(mstmt, 1, now_iso, -1, SQLITE_STATIC);
+        sqlite3_step(mstmt);
+        sqlite3_finalize(mstmt);
+    }
     return 0;
 }
 
-static int init_schema(sqlite3 *db, char *err_buf, size_t err_sz) {
+static int init_schema(sqlite3 *db, const char *db_path, char *err_buf, size_t err_sz) {
     const char *ddl =
         "PRAGMA foreign_keys = ON;"
         "PRAGMA journal_mode = WAL;"
@@ -494,7 +568,7 @@ static int init_schema(sqlite3 *db, char *err_buf, size_t err_sz) {
         sqlite3_free(sql_err);
         return -1;
     }
-    return run_migrations_v2(db, err_buf, err_sz);
+    return run_migrations_v2(db, db_path, err_buf, err_sz);
 }
 
 static const char *col_text(sqlite3_stmt *stmt, int col) {
@@ -700,15 +774,16 @@ StRepository *st_repo_open(const char *db_path, const char *papers_dir, int k, i
         if (v >= 8 && v <= 512) repo->tokenized_lru_cap = (size_t)v;
     }
     repo->index = st_index_create(16384);
-    pthread_mutex_init(&repo->lock, NULL);
+    st_mutex_init(&repo->lock);
 
     if (!repo->index || sqlite3_open(db_path, &repo->db) != SQLITE_OK) {
         set_err(err_buf, err_sz, repo->db ? sqlite3_errmsg(repo->db) : "Failed opening SQLite database.");
         st_repo_close(repo);
         return NULL;
     }
+    sqlite3_busy_timeout(repo->db, 10000);
 
-    if (init_schema(repo->db, err_buf, err_sz) != 0) {
+    if (init_schema(repo->db, db_path, err_buf, err_sz) != 0) {
         st_repo_close(repo);
         return NULL;
     }
@@ -723,7 +798,11 @@ StRepository *st_repo_open(const char *db_path, const char *papers_dir, int k, i
 
 void st_repo_close(StRepository *repo) {
     if (!repo) return;
-    if (repo->db) sqlite3_close(repo->db);
+    if (repo->db) {
+        /* Flush WAL back into the main .db file for safe single-file Ubuntu <-> Windows portability */
+        sqlite3_exec(repo->db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        sqlite3_close(repo->db);
+    }
     st_index_destroy(repo->index);
     for (size_t i = 0; i < repo->paper_count; i++) {
         paper_record_free(&repo->papers[i]);
@@ -731,16 +810,16 @@ void st_repo_close(StRepository *repo) {
     free(repo->papers);
     free(repo->db_path);
     free(repo->papers_dir);
-    pthread_mutex_destroy(&repo->lock);
+    st_mutex_destroy(&repo->lock);
     free(repo);
 }
 
 void st_repo_lock(StRepository *repo) {
-    if (repo) pthread_mutex_lock(&repo->lock);
+    if (repo) st_mutex_lock(&repo->lock);
 }
 
 void st_repo_unlock(StRepository *repo) {
-    if (repo) pthread_mutex_unlock(&repo->lock);
+    if (repo) st_mutex_unlock(&repo->lock);
 }
 
 const StInvertedIndex *st_repo_get_index(const StRepository *repo) { return repo ? repo->index : NULL; }
@@ -750,6 +829,15 @@ int st_repo_get_k(const StRepository *repo) { return repo ? repo->k : ST_DEFAULT
 int st_repo_get_w(const StRepository *repo) { return repo ? repo->w : ST_DEFAULT_W; }
 
 size_t st_get_process_rss_kb(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return (size_t)(pmc.WorkingSetSize / 1024);
+    }
+    return 0;
+#else
     FILE *fp = fopen("/proc/self/status", "r");
     if (!fp) return 0;
     char line[256];
@@ -763,6 +851,7 @@ size_t st_get_process_rss_kb(void) {
     }
     fclose(fp);
     return rss;
+#endif
 }
 
 int st_repo_get_storage_stats(StRepository *repo, StStorageStats *out_stats) {
@@ -780,10 +869,10 @@ int st_repo_get_storage_stats(StRepository *repo, StStorageStats *out_stats) {
     }
     out_stats->papers_dir_bytes = st_dir_disk_usage_bytes(repo->papers_dir);
     out_stats->total_storage_bytes = out_stats->db_size_bytes + out_stats->papers_dir_bytes;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     out_stats->lru_cached_docs = repo->tokenized_loaded_count;
     out_stats->lru_cap = repo->tokenized_lru_cap;
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     out_stats->process_rss_kb = st_get_process_rss_kb();
     return 0;
 }
@@ -901,7 +990,7 @@ const StPaperRecord *st_repo_find_by_title_year(const StRepository *repo, const 
 
 char *st_repo_cache_get(StRepository *repo, const char *cache_key) {
     if (!repo || !cache_key || !*cache_key) return NULL;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     char *result = NULL;
     sqlite3_stmt *stmt = NULL;
     time_t now = time(NULL);
@@ -917,13 +1006,13 @@ char *st_repo_cache_get(StRepository *repo, const char *cache_key) {
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return result;
 }
 
 int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *provider, const char *response_json, int ttl_seconds) {
     if (!repo || !cache_key || !response_json) return -1;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     time_t now = time(NULL);
     time_t exp = now + (ttl_seconds > 0 ? ttl_seconds : 1800);
     sqlite3_stmt *stmt = NULL;
@@ -941,7 +1030,7 @@ int st_repo_cache_put(StRepository *repo, const char *cache_key, const char *pro
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
@@ -949,7 +1038,7 @@ int st_repo_ref_cache_get(StRepository *repo, const char *ref_key, char **out_js
     if (out_json) *out_json = NULL;
     if (!repo || !repo->db || !ref_key || !*ref_key || !out_json) return -1;
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     time_t now = time(NULL);
     sqlite3_stmt *stmt = NULL;
     int rc = -1;
@@ -968,14 +1057,14 @@ int st_repo_ref_cache_get(StRepository *repo, const char *ref_key, char **out_js
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
 int st_repo_ref_cache_put(StRepository *repo, const char *ref_key, const char *resolved_json, int ttl_seconds) {
     if (!repo || !repo->db || !ref_key || !*ref_key || !resolved_json) return -1;
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     time_t now = time(NULL);
     time_t exp = now + (ttl_seconds > 0 ? ttl_seconds : (7 * 86400));
     sqlite3_stmt *stmt = NULL;
@@ -992,7 +1081,7 @@ int st_repo_ref_cache_put(StRepository *repo, const char *ref_key, const char *r
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
@@ -1116,7 +1205,7 @@ int st_repo_add_paper_v2(
 
     /* Primary deduplication using stable identifiers and content checksum (skip if explicit_id replacement) */
     if (!is_explicit) {
-        pthread_mutex_lock(&repo->lock);
+        st_mutex_lock(&repo->lock);
         const StPaperRecord *dup = NULL;
         if (norm_doi[0]) dup = st_repo_find_by_doi(repo, norm_doi);
         if (!dup && params->openalex_id && params->openalex_id[0]) {
@@ -1137,11 +1226,11 @@ int st_repo_add_paper_v2(
         if (dup) {
             if (out_was_duplicate) *out_was_duplicate = true;
             if (out_paper_id && out_paper_id_sz > 0) snprintf(out_paper_id, out_paper_id_sz, "%s", dup->id);
-            pthread_mutex_unlock(&repo->lock);
+            st_mutex_unlock(&repo->lock);
             st_tokenized_doc_free(&tok);
             return 0;
         }
-        pthread_mutex_unlock(&repo->lock);
+        st_mutex_unlock(&repo->lock);
     }
 
     StKGramHash *kgrams = NULL;
@@ -1172,7 +1261,7 @@ int st_repo_add_paper_v2(
     char created_at[40];
     format_utc_iso8601(created_at, sizeof(created_at));
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
 
     sqlite3_exec(repo->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
     sqlite3_stmt *del_p = NULL;
@@ -1197,7 +1286,7 @@ int st_repo_add_paper_v2(
     int rc = sqlite3_prepare_v2(repo->db, ins_sql, -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         sqlite3_exec(repo->db, "ROLLBACK;", NULL, NULL, NULL);
-        pthread_mutex_unlock(&repo->lock);
+        st_mutex_unlock(&repo->lock);
         free(fps);
         free(authors_json);
         free(spans_json);
@@ -1246,7 +1335,7 @@ int st_repo_add_paper_v2(
     size_t stored_fps = 0;
     if (step_rc != SQLITE_DONE || persist_fingerprints_for_doc(repo->db, doc_id, fps, fp_cnt, &stored_fps) != 0) {
         sqlite3_exec(repo->db, "ROLLBACK;", NULL, NULL, NULL);
-        pthread_mutex_unlock(&repo->lock);
+        st_mutex_unlock(&repo->lock);
         free(fps);
         free(authors_json);
         free(spans_json);
@@ -1337,7 +1426,7 @@ int st_repo_add_paper_v2(
     }
     free(spans_json);
 
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
 
     if (out_paper_id && out_paper_id_sz > 0) {
         snprintf(out_paper_id, out_paper_id_sz, "%s", doc_id);
@@ -1385,7 +1474,7 @@ int st_repo_add_paper(
 
 bool st_repo_remove_paper(StRepository *repo, const char *paper_id) {
     if (!repo || !paper_id) return false;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
 
     int found = -1;
     for (size_t i = 0; i < repo->paper_count; i++) {
@@ -1395,7 +1484,7 @@ bool st_repo_remove_paper(StRepository *repo, const char *paper_id) {
         }
     }
     if (found < 0) {
-        pthread_mutex_unlock(&repo->lock);
+        st_mutex_unlock(&repo->lock);
         return false;
     }
 
@@ -1424,13 +1513,13 @@ bool st_repo_remove_paper(StRepository *repo, const char *paper_id) {
     }
     repo->paper_count--;
 
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return true;
 }
 
 int st_repo_rebuild_index(StRepository *repo, size_t *out_docs, size_t *out_postings) {
     if (!repo) return -1;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
 
     st_index_clear(repo->index);
     sqlite3_exec(repo->db, "BEGIN IMMEDIATE;", NULL, NULL, NULL);
@@ -1479,7 +1568,7 @@ int st_repo_rebuild_index(StRepository *repo, size_t *out_docs, size_t *out_post
     if (upd) sqlite3_finalize(upd);
     sqlite3_exec(repo->db, "COMMIT;", NULL, NULL, NULL);
 
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     if (out_docs) *out_docs = docs_rebuilt;
     if (out_postings) *out_postings = total_postings;
     return 0;
@@ -1597,73 +1686,20 @@ int st_validate_arxiv_input(const char *input, char *out_arxiv_id, size_t out_sz
     return 0;
 }
 
-/* Securely fetch URL via fork() + execvp() curl (HTTPS only, capped size, no shell). */
+/* Cross-platform SSRF-hardened HTTPS download delegating to st_http_get(). */
 static unsigned char *secure_curl_fetch(const char *url, size_t max_bytes, size_t *out_len, char *err_buf, size_t err_sz) {
-    char tmp_path[] = "/tmp/scholartrace_dl_XXXXXX";
-    int fd = mkstemp(tmp_path);
-    if (fd < 0) {
-        set_err(err_buf, err_sz, "Failed creating temporary download file.");
-        return NULL;
-    }
-    close(fd);
-
-    char max_str[32];
-    snprintf(max_str, sizeof(max_str), "%zu", max_bytes);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        unlink(tmp_path);
-        set_err(err_buf, err_sz, "Failed to fork curl subprocess.");
-        return NULL;
-    }
-    if (pid == 0) {
-        char *const argv[] = {
-            "curl",
-            "-fsSL",
-            "--proto", "=https",
-            "--proto-redir", "=https",
-            "--max-time", "40",
-            "--max-filesize", max_str,
-            "-A", "ScholarTrace-C17/2.0 (Academic DSA Project)",
-            "-o", tmp_path,
-            (char *)url,
-            NULL
-        };
-        execvp("curl", argv);
-        _exit(127);
-    }
-
-    int status = 0;
-    waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        unlink(tmp_path);
+    StHttpResponse resp;
+    if (st_http_get(url, "arxiv", NULL, max_bytes, 40, 1, NULL, &resp) != 0 || !resp.body || resp.body_len == 0) {
         set_err(err_buf, err_sz,
-                "Failed to download from arXiv. Check network connectivity or upload the PDF locally.");
+                resp.error[0] ? resp.error
+                              : "Failed to download from arXiv. Check network connectivity or upload the PDF locally.");
+        st_http_response_free(&resp);
         return NULL;
     }
-
-    FILE *fp = fopen(tmp_path, "rb");
-    if (!fp) {
-        unlink(tmp_path);
-        set_err(err_buf, err_sz, "Failed reading downloaded arXiv payload.");
-        return NULL;
-    }
-    fseek(fp, 0, SEEK_END);
-    long sz = ftell(fp);
-    rewind(fp);
-    if (sz <= 0 || (size_t)sz > max_bytes) {
-        fclose(fp);
-        unlink(tmp_path);
-        set_err(err_buf, err_sz, "Downloaded arXiv payload was empty or exceeded size limit.");
-        return NULL;
-    }
-    unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1);
-    size_t nr = buf ? fread(buf, 1, (size_t)sz, fp) : 0;
-    fclose(fp);
-    unlink(tmp_path);
-    if (!buf) return NULL;
-    buf[nr] = '\0';
-    *out_len = nr;
+    unsigned char *buf = resp.body;
+    *out_len = resp.body_len;
+    resp.body = NULL;
+    st_http_response_free(&resp);
     return buf;
 }
 
@@ -1708,14 +1744,14 @@ int st_repo_import_arxiv(
     char abs_url[160];
     snprintf(abs_url, sizeof(abs_url), "https://arxiv.org/abs/%s", arxiv_id);
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     const StPaperRecord *existing = st_repo_find_by_source_url(repo, abs_url);
     if (existing) {
         if (out_paper_id && out_paper_id_sz > 0) snprintf(out_paper_id, out_paper_id_sz, "%s", existing->id);
-        pthread_mutex_unlock(&repo->lock);
+        st_mutex_unlock(&repo->lock);
         return 0;
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
 
     char api_url[192];
     char pdf_url[160];
@@ -1915,7 +1951,7 @@ static bool contains_icase(const char *hay, const char *needle) {
 }
 
 cJSON *st_repo_list_papers_paginated_json(StRepository *repo, const char *search, const char *subject, int limit, int offset) {
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     cJSON *root = cJSON_CreateObject();
     cJSON *arr = cJSON_CreateArray();
     size_t matched = 0;
@@ -1951,7 +1987,7 @@ cJSON *st_repo_list_papers_paginated_json(StRepository *repo, const char *search
     cJSON_AddNumberToObject(root, "offset", (double)off);
     cJSON_AddNumberToObject(root, "limit", (double)lim);
     cJSON_AddItemToObject(root, "papers", arr);
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return root;
 }
 
@@ -1963,7 +1999,7 @@ int st_repo_get_stats(StRepository *repo, StRepoStats *out_stats) {
     if (!repo || !out_stats) return -1;
     memset(out_stats, 0, sizeof(*out_stats));
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     out_stats->total_papers = repo->paper_count;
     for (size_t i = 0; i < repo->paper_count; i++) {
         const StPaperRecord *rec = &repo->papers[i];
@@ -1991,7 +2027,7 @@ int st_repo_get_stats(StRepository *repo, StRepoStats *out_stats) {
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return 0;
 }
 
@@ -2024,7 +2060,7 @@ int st_repo_save_report(
     const char *report_json
 ) {
     if (!repo || !report_id || !report_json) return -1;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     const char *sql =
         "INSERT OR REPLACE INTO reports ("
         " id, submission_title, submission_format, overall_similarity, exact_similarity,"
@@ -2045,13 +2081,13 @@ int st_repo_save_report(
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
 char *st_repo_get_report_json(StRepository *repo, const char *report_id) {
     if (!repo || !report_id) return NULL;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     char *result = NULL;
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(repo->db, "SELECT report_json FROM reports WHERE id = ?;", -1, &stmt, NULL) == SQLITE_OK) {
@@ -2062,12 +2098,12 @@ char *st_repo_get_report_json(StRepository *repo, const char *report_id) {
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return result;
 }
 
 cJSON *st_repo_list_recent_reports_json(StRepository *repo, int limit) {
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     cJSON *arr = cJSON_CreateArray();
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -2090,7 +2126,7 @@ cJSON *st_repo_list_recent_reports_json(StRepository *repo, int limit) {
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return arr;
 }
 
@@ -2130,7 +2166,7 @@ cJSON *st_repo_get_history_analytics_json(StRepository *repo) {
     cJSON *root = cJSON_CreateObject();
     if (!repo) return root;
 
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
 
     cJSON *timeline = cJSON_CreateArray();
     size_t total_reports = 0;
@@ -2237,7 +2273,7 @@ cJSON *st_repo_get_history_analytics_json(StRepository *repo) {
         sqlite3_finalize(stmt);
     }
 
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
 
     cJSON_AddNumberToObject(root, "total_reports", (double)total_reports);
     double avg_sim = (total_reports > 0) ? (floor((sum_sim / (double)total_reports) * 100.0 + 0.5) / 100.0) : 0.0;
@@ -2341,7 +2377,7 @@ StInvertedIndex *st_repo_build_transient_index(StRepository *repo, int k, int w)
 
 bool st_repo_bulk_seen_exists(StRepository *repo, const char *key_hash) {
     if (!repo || !key_hash || !*key_hash) return false;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     bool exists = false;
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(repo->db, "SELECT 1 FROM bulk_import_seen WHERE key_hash = ? LIMIT 1;", -1, &stmt, NULL) == SQLITE_OK) {
@@ -2349,13 +2385,13 @@ bool st_repo_bulk_seen_exists(StRepository *repo, const char *key_hash) {
         if (sqlite3_step(stmt) == SQLITE_ROW) exists = true;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return exists;
 }
 
 int st_repo_bulk_seen_mark(StRepository *repo, const char *key_hash, const char *provider, const char *outcome) {
     if (!repo || !key_hash || !*key_hash) return -1;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     int rc = -1;
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
@@ -2369,7 +2405,7 @@ int st_repo_bulk_seen_mark(StRepository *repo, const char *key_hash, const char 
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
@@ -2392,7 +2428,7 @@ int st_repo_bulk_job_save(
     const char *last_error
 ) {
     if (!repo || !job_id) return -1;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     int rc = -1;
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -2421,7 +2457,7 @@ int st_repo_bulk_job_save(
         if (sqlite3_step(stmt) == SQLITE_DONE) rc = 0;
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return rc;
 }
 
@@ -2451,7 +2487,7 @@ static cJSON *bulk_job_row_to_json(sqlite3_stmt *stmt) {
 
 cJSON *st_repo_bulk_job_load_json(StRepository *repo, const char *job_id) {
     if (!repo || !job_id) return NULL;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     cJSON *res = NULL;
     sqlite3_stmt *stmt = NULL;
     const char *sql =
@@ -2464,14 +2500,14 @@ cJSON *st_repo_bulk_job_load_json(StRepository *repo, const char *job_id) {
         if (sqlite3_step(stmt) == SQLITE_ROW) res = bulk_job_row_to_json(stmt);
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return res;
 }
 
 cJSON *st_repo_bulk_jobs_list_json(StRepository *repo, int limit) {
     cJSON *arr = cJSON_CreateArray();
     if (!repo) return arr;
-    pthread_mutex_lock(&repo->lock);
+    st_mutex_lock(&repo->lock);
     sqlite3_stmt *stmt = NULL;
     const char *sql =
         "SELECT job_id, status, target_count, subjects_json, providers_json,"
@@ -2485,6 +2521,6 @@ cJSON *st_repo_bulk_jobs_list_json(StRepository *repo, int limit) {
         }
         sqlite3_finalize(stmt);
     }
-    pthread_mutex_unlock(&repo->lock);
+    st_mutex_unlock(&repo->lock);
     return arr;
 }

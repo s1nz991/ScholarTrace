@@ -7,6 +7,7 @@
 #include "st_http_client.h"
 #include "st_hybrid_engine.h"
 #include "st_merge_sort.h"
+#include "st_platform.h"
 #include "st_reference_extractor.h"
 #include "st_report.h"
 #include "st_similarity.h"
@@ -14,18 +15,13 @@
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
-#include <unistd.h>
 
 static long long now_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    return st_monotonic_ms();
 }
 
 /* ============================================================================
@@ -617,16 +613,16 @@ typedef struct {
     char ***priority_docs;
     size_t *priority_cnt;
     size_t *priority_cap;
-    pthread_mutex_t lock;
+    st_mutex_t lock;
 } StRefPoolCtx;
 
 static void *ref_pass1_worker(void *arg) {
     StRefPoolCtx *ctx = (StRefPoolCtx *)arg;
     for (;;) {
         if (ctx->cancel_flag && *ctx->cancel_flag) break;
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         size_t i = ctx->next_idx++;
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
         if (i >= ctx->cap_refs) break;
 
         StRefWork *w = &ctx->work[i];
@@ -634,10 +630,10 @@ static void *ref_pass1_worker(void *arg) {
         if (w->is_local || w->from_ref_cache || w->status[0] != '\0') continue;
 
         if ((ctx->deadline_ms - now_mono_ms()) <= 10000LL) {
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->cov->provider_incomplete = true;
             cov_add_warning(ctx->cov, "Reference resolution time budget reached; remaining references marked unresolved.");
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             snprintf(w->status, sizeof(w->status), "unresolved");
             snprintf(w->status_reason, sizeof(w->status_reason), "Time budget reached before resolving this reference.");
             continue;
@@ -655,9 +651,9 @@ static void *ref_pass1_worker(void *arg) {
             req.timeout_sec = 6;
             StSearchResponse sr;
             if (st_academic_search(ctx->repo, &req, ctx->cancel_flag, &sr) == 0) {
-                pthread_mutex_lock(&ctx->lock);
+                st_mutex_lock(&ctx->lock);
                 cov_add_provider(ctx->cov, "openalex");
-                pthread_mutex_unlock(&ctx->lock);
+                st_mutex_unlock(&ctx->lock);
                 if (sr.count > 0) {
                     copy_discovered_paper(&w->best, &sr.papers[0]);
                     w->resolved = true;
@@ -679,9 +675,9 @@ static void *ref_pass1_worker(void *arg) {
             req.timeout_sec = 6;
             StSearchResponse sr;
             if (st_academic_search(ctx->repo, &req, ctx->cancel_flag, &sr) == 0) {
-                pthread_mutex_lock(&ctx->lock);
+                st_mutex_lock(&ctx->lock);
                 cov_add_provider(ctx->cov, "arxiv");
-                pthread_mutex_unlock(&ctx->lock);
+                st_mutex_unlock(&ctx->lock);
                 if (sr.count > 0) {
                     copy_discovered_paper(&w->best, &sr.papers[0]);
                     w->resolved = true;
@@ -703,9 +699,9 @@ static void *ref_pass1_worker(void *arg) {
             req.timeout_sec = 6;
             StSearchResponse sr;
             if (st_academic_search(ctx->repo, &req, ctx->cancel_flag, &sr) == 0) {
-                pthread_mutex_lock(&ctx->lock);
+                st_mutex_lock(&ctx->lock);
                 cov_add_provider(ctx->cov, "openalex");
-                pthread_mutex_unlock(&ctx->lock);
+                st_mutex_unlock(&ctx->lock);
                 for (size_t c = 0; c < sr.count; c++) {
                     double conf = st_reference_match_confidence(
                         ref, sr.papers[c].title, sr.papers[c].authors_csv,
@@ -745,9 +741,9 @@ static void *ref_pass1_worker(void *arg) {
             creq.timeout_sec = 5;
             StSearchResponse csr;
             if (st_academic_search(ctx->repo, &creq, ctx->cancel_flag, &csr) == 0) {
-                pthread_mutex_lock(&ctx->lock);
+                st_mutex_lock(&ctx->lock);
                 cov_add_provider(ctx->cov, "crossref");
-                pthread_mutex_unlock(&ctx->lock);
+                st_mutex_unlock(&ctx->lock);
                 for (size_t c = 0; c < csr.count; c++) {
                     double conf = st_reference_match_confidence(
                         ref, csr.papers[c].title, csr.papers[c].authors_csv,
@@ -780,16 +776,16 @@ static void *ref_pass1_worker(void *arg) {
             st_repo_unlock(ctx->repo);
 
             if (w->is_local) {
-                pthread_mutex_lock(&ctx->lock);
+                st_mutex_lock(&ctx->lock);
                 ctx->indexed_local++;
                 ctx->cov->references_accessible++;
                 ctx->cov->papers_already_indexed++;
                 add_priority_doc(ctx->priority_docs, ctx->priority_cnt, ctx->priority_cap, w->local_paper_id);
-                pthread_mutex_unlock(&ctx->lock);
+                st_mutex_unlock(&ctx->lock);
             }
         }
 
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         ctx->done_cnt++;
         if (ctx->progress_cb) {
             int pct = 18 + (int)((ctx->done_cnt * 18) / (ctx->cap_refs > 0 ? ctx->cap_refs : 1));
@@ -799,7 +795,7 @@ static void *ref_pass1_worker(void *arg) {
             ctx->progress_cb(ctx->progress_ctx, "extracting_references", "Resolving cited references",
                              det, pct, ctx->cov, NULL, 0);
         }
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
     }
     return NULL;
 }
@@ -808,10 +804,10 @@ static void *ref_pass2_download_worker(void *arg) {
     StRefPoolCtx *ctx = (StRefPoolCtx *)arg;
     for (;;) {
         if (ctx->cancel_flag && *ctx->cancel_flag) break;
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         size_t i = ctx->next_idx++;
         int dl_used_snap = ctx->ref_dl_used;
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
         if (i >= ctx->cap_refs) break;
 
         StRefWork *w = &ctx->work[i];
@@ -826,7 +822,7 @@ static void *ref_pass2_download_worker(void *arg) {
         if (rsec < dl_t) dl_t = (int)(rsec > 4 ? rsec : 4);
         int rrc = st_retrieve_and_index_paper_ex(ctx->repo, &w->best, NULL, 0, true, 150, dl_t, ctx->cancel_flag, &out);
 
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         if (rrc == 0 && out.success) {
             snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", out.paper_id);
             add_priority_doc(ctx->priority_docs, ctx->priority_cnt, ctx->priority_cap, out.paper_id);
@@ -851,7 +847,7 @@ static void *ref_pass2_download_worker(void *arg) {
             snprintf(w->status_reason, sizeof(w->status_reason), "%s",
                      out.message[0] ? out.message : "Open-access link returned non-extractable or restricted content.");
         }
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
     }
     return NULL;
 }
@@ -860,10 +856,10 @@ static void *ref_pass3_rescue_worker(void *arg) {
     StRefPoolCtx *ctx = (StRefPoolCtx *)arg;
     for (;;) {
         if (ctx->cancel_flag && *ctx->cancel_flag) break;
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         size_t i = ctx->next_idx++;
         int dl_used_snap = ctx->ref_dl_used;
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
         if (i >= ctx->cap_refs) break;
         if (dl_used_snap >= ctx->max_ref_downloads || (ctx->deadline_ms - now_mono_ms()) <= 10000LL) break;
 
@@ -886,9 +882,9 @@ static void *ref_pass3_rescue_worker(void *arg) {
         ereq.timeout_sec = 5;
         StSearchResponse esr;
         if (st_academic_search(ctx->repo, &ereq, ctx->cancel_flag, &esr) == 0) {
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             cov_add_provider(ctx->cov, "europe_pmc");
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             for (size_t c = 0; c < esr.count; c++) {
                 double conf = st_reference_match_confidence(
                     ref, esr.papers[c].title, esr.papers[c].authors_csv,
@@ -912,7 +908,7 @@ static void *ref_pass3_rescue_worker(void *arg) {
         if (found_oa && w->resolved) {
             StRetrieveOutcome out;
             int rrc = st_retrieve_and_index_paper_ex(ctx->repo, &w->best, NULL, 0, true, 150, 8, ctx->cancel_flag, &out);
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             if (rrc == 0 && out.success) {
                 snprintf(w->local_paper_id, sizeof(w->local_paper_id), "%s", out.paper_id);
                 add_priority_doc(ctx->priority_docs, ctx->priority_cnt, ctx->priority_cap, out.paper_id);
@@ -937,7 +933,7 @@ static void *ref_pass3_rescue_worker(void *arg) {
                 snprintf(w->status_reason, sizeof(w->status_reason), "%s",
                          out.message[0] ? out.message : "Open-access full text could not be extracted.");
             }
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
         }
     }
     return NULL;
@@ -951,10 +947,10 @@ static void run_ref_worker_pool(StRefPoolCtx *ctx, void *(*fn)(void *), size_t n
     }
     if (num_workers > 4) num_workers = 4;
     if (num_workers > ctx->cap_refs) num_workers = ctx->cap_refs;
-    pthread_t tids[4];
+    st_thread_t tids[4];
     size_t spawned = 0;
     for (size_t t = 0; t < num_workers; t++) {
-        if (pthread_create(&tids[spawned], NULL, fn, ctx) == 0) {
+        if (st_thread_create(&tids[spawned], fn, ctx) == 0) {
             spawned++;
         }
     }
@@ -963,7 +959,7 @@ static void run_ref_worker_pool(StRefPoolCtx *ctx, void *(*fn)(void *), size_t n
         return;
     }
     for (size_t t = 0; t < spawned; t++) {
-        pthread_join(tids[t], NULL);
+        st_thread_join(tids[t]);
     }
 }
 
@@ -1123,7 +1119,7 @@ static cJSON *resolve_and_retrieve_references(
         pctx.priority_docs = priority_docs;
         pctx.priority_cnt = priority_cnt;
         pctx.priority_cap = priority_cap;
-        pthread_mutex_init(&pctx.lock, NULL);
+        st_mutex_init(&pctx.lock);
 
         /* Pass 1: Parallel 4-worker metadata & OA URL resolution */
         run_ref_worker_pool(&pctx, ref_pass1_worker, 4);
@@ -1146,7 +1142,7 @@ static cJSON *resolve_and_retrieve_references(
         indexed_local += pctx.indexed_local;
         retrieved_ft += pctx.retrieved_ft;
         failed_cnt += pctx.failed_cnt;
-        pthread_mutex_destroy(&pctx.lock);
+        st_mutex_destroy(&pctx.lock);
     }
 
     /* Finalize JSON array & persist resolved non-local outcomes to ref_resolution_cache */
@@ -1328,7 +1324,7 @@ typedef struct {
     StDiscoveredPaper **all_cands;
     size_t *all_cnt;
     size_t *all_cap;
-    pthread_mutex_t lock;
+    st_mutex_t lock;
     size_t next_q;
 } StSearchPoolCtx;
 
@@ -1336,17 +1332,17 @@ static void *online_search_worker(void *arg) {
     StSearchPoolCtx *ctx = (StSearchPoolCtx *)arg;
     for (;;) {
         if (ctx->cancel_flag && *ctx->cancel_flag) break;
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         size_t q = ctx->next_q++;
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
         if (q >= ctx->query_cnt) break;
 
         long long rem_sec = (ctx->deadline_ms - now_mono_ms()) / 1000LL;
         if (rem_sec <= 10) {
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->cov->provider_incomplete = true;
             cov_add_warning(ctx->cov, "Search time budget reached; continuing with candidates discovered so far.");
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             break;
         }
 
@@ -1372,7 +1368,7 @@ static void *online_search_worker(void *arg) {
             search_rc = st_academic_search(ctx->repo, &sreq, ctx->cancel_flag, &sr);
         }
 
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         if (search_rc == 0) {
             for (size_t p = 0; p < sr.providers_searched_count; p++) cov_add_provider(ctx->cov, sr.providers_searched[p]);
             for (size_t w = 0; w < sr.warnings_count; w++) cov_add_warning(ctx->cov, sr.warnings[w]);
@@ -1399,7 +1395,7 @@ static void *online_search_worker(void *arg) {
             ctx->cov->provider_incomplete = true;
             cov_add_warning(ctx->cov, "External provider query failed.");
         }
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
     }
     return NULL;
 }
@@ -1416,7 +1412,7 @@ typedef struct {
     char ***priority_docs;
     size_t *priority_cnt;
     size_t *priority_cap;
-    pthread_mutex_t lock;
+    st_mutex_t lock;
     size_t next_idx;
     int dl_attempted;
     int dl_succeeded;
@@ -1428,21 +1424,21 @@ static void *online_retrieve_worker(void *arg) {
         if (ctx->cancel_flag && *ctx->cancel_flag) break;
         long long rem_sec = (ctx->deadline_ms - now_mono_ms()) / 1000LL;
         if (rem_sec <= 8) {
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->cov->provider_incomplete = true;
             cov_add_warning(ctx->cov, "Retrieval time budget reached; proceeding to comparison.");
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             break;
         }
 
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         if (ctx->dl_succeeded >= ctx->max_downloads || ctx->dl_attempted >= ctx->max_attempts) {
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             break;
         }
         size_t i = ctx->next_idx++;
         if (i >= ctx->cand_cnt) {
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             break;
         }
         StDiscoveredPaper *cand = &ctx->cands[i];
@@ -1454,15 +1450,15 @@ static void *online_retrieve_worker(void *arg) {
             if (cand->local_paper_id) {
                 add_priority_doc(ctx->priority_docs, ctx->priority_cnt, ctx->priority_cap, cand->local_paper_id);
             }
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             continue;
         }
         if (!cand->full_text_available && !cand->pdf_url && !cand->arxiv_id && !cand->fulltext_xml_url) {
             ctx->cov->papers_inaccessible_or_failed++;
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             continue;
         }
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
 
         /* Check negative download-failure cache (avoids retrying 403/dead URLs for 24h) */
         char df_key[80];
@@ -1470,19 +1466,19 @@ static void *online_retrieve_worker(void *arg) {
         char *cached_fail = NULL;
         if (st_repo_ref_cache_get(ctx->repo, df_key, &cached_fail) == 0 && cached_fail) {
             free(cached_fail);
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->cov->papers_inaccessible_or_failed++;
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             continue;
         }
 
-        pthread_mutex_lock(&ctx->lock);
+        st_mutex_lock(&ctx->lock);
         if (ctx->dl_succeeded >= ctx->max_downloads || ctx->dl_attempted >= ctx->max_attempts) {
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
             break;
         }
         ctx->dl_attempted++;
-        pthread_mutex_unlock(&ctx->lock);
+        st_mutex_unlock(&ctx->lock);
 
         StRetrieveOutcome ro;
         int dl_t = (int)(rem_sec < 5 ? rem_sec : 5);
@@ -1491,18 +1487,18 @@ static void *online_retrieve_worker(void *arg) {
         if (ro.cancelled) break;
 
         if (rc == 0 && ro.success) {
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->dl_succeeded++;
             ctx->cov->papers_retrieved++;
             add_priority_doc(ctx->priority_docs, ctx->priority_cnt, ctx->priority_cap, ro.paper_id);
             if (ro.was_already_indexed) ctx->cov->papers_already_indexed++;
             else ctx->cov->papers_newly_indexed++;
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
         } else {
             st_repo_ref_cache_put(ctx->repo, df_key, "{\"failed\":true}", 86400);
-            pthread_mutex_lock(&ctx->lock);
+            st_mutex_lock(&ctx->lock);
             ctx->cov->papers_inaccessible_or_failed++;
-            pthread_mutex_unlock(&ctx->lock);
+            st_mutex_unlock(&ctx->lock);
         }
     }
     return NULL;
@@ -1670,23 +1666,23 @@ static cJSON *execute_online_pipeline(
         sctx.all_cands = &all_cands;
         sctx.all_cnt = &all_cnt;
         sctx.all_cap = &all_cap;
-        pthread_mutex_init(&sctx.lock, NULL);
+        st_mutex_init(&sctx.lock);
 
         size_t s_workers = query_cnt < 3 ? query_cnt : 3;
         if (s_workers <= 1) {
             online_search_worker(&sctx);
         } else {
-            pthread_t stids[3];
+            st_thread_t stids[3];
             size_t sp = 0;
             for (size_t t = 0; t < s_workers; t++) {
-                if (pthread_create(&stids[sp], NULL, online_search_worker, &sctx) == 0) sp++;
+                if (st_thread_create(&stids[sp], online_search_worker, &sctx) == 0) sp++;
             }
             if (sp == 0) online_search_worker(&sctx);
             else {
-                for (size_t t = 0; t < sp; t++) pthread_join(stids[t], NULL);
+                for (size_t t = 0; t < sp; t++) st_thread_join(stids[t]);
             }
         }
-        pthread_mutex_destroy(&sctx.lock);
+        st_mutex_destroy(&sctx.lock);
         cov.timing_online_search_ms = now_mono_ms() - stage_t0;
 
         if (cancel_flag && *cancel_flag) {
@@ -1741,23 +1737,23 @@ static cJSON *execute_online_pipeline(
         rctx.priority_docs = &priority_docs;
         rctx.priority_cnt = &priority_cnt;
         rctx.priority_cap = &priority_cap;
-        pthread_mutex_init(&rctx.lock, NULL);
+        st_mutex_init(&rctx.lock);
 
         size_t r_workers = all_cnt < 3 ? all_cnt : 3;
         if (r_workers <= 1) {
             online_retrieve_worker(&rctx);
         } else {
-            pthread_t rtids[3];
+            st_thread_t rtids[3];
             size_t rp = 0;
             for (size_t t = 0; t < r_workers; t++) {
-                if (pthread_create(&rtids[rp], NULL, online_retrieve_worker, &rctx) == 0) rp++;
+                if (st_thread_create(&rtids[rp], online_retrieve_worker, &rctx) == 0) rp++;
             }
             if (rp == 0) online_retrieve_worker(&rctx);
             else {
-                for (size_t t = 0; t < rp; t++) pthread_join(rtids[t], NULL);
+                for (size_t t = 0; t < rp; t++) st_thread_join(rtids[t]);
             }
         }
-        pthread_mutex_destroy(&rctx.lock);
+        st_mutex_destroy(&rctx.lock);
         cov.timing_online_retrieve_ms = now_mono_ms() - stage_t0;
 
         for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
@@ -1933,11 +1929,11 @@ typedef struct {
     StAnalysisConfig analysis_cfg;
     StOnlineAnalysisOptions online_opts;
     char provider_filter_buf[32];
-    pthread_t thread;
+    st_thread_t thread;
     bool thread_active;
 } StOnlineJob;
 
-static pthread_mutex_t g_jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_jobs_lock = ST_MUTEX_INITIALIZER;
 static StOnlineJob g_jobs[ST_MAX_ONLINE_JOBS];
 static unsigned int g_job_seq = 0;
 
@@ -1961,7 +1957,7 @@ static void job_progress_cb(
     size_t query_cnt
 ) {
     StOnlineJob *j = (StOnlineJob *)ctx;
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     snprintf(j->stage, sizeof(j->stage), "%s", stage ? stage : "");
     snprintf(j->stage_label, sizeof(j->stage_label), "%s", stage_label ? stage_label : "");
     snprintf(j->stage_detail, sizeof(j->stage_detail), "%s", detail ? detail : "");
@@ -1974,15 +1970,15 @@ static void job_progress_cb(
             j->query_cnt = query_cnt;
         }
     }
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
 }
 
 static void *online_job_worker(void *arg) {
     StOnlineJob *j = (StOnlineJob *)arg;
 
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     snprintf(j->status, sizeof(j->status), "running");
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
 
     bool cancelled = false, timed_out = false;
     char err[256] = {0};
@@ -2008,7 +2004,7 @@ static void *online_job_worker(void *arg) {
     if (cJSON_IsString(rid_it) && rid_it->valuestring) snprintf(rid, sizeof(rid), "%s", rid_it->valuestring);
     cJSON_Delete(report);
 
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     st_parsed_doc_free(&j->parsed);
     j->finished_ms = now_mono_ms();
     if (cancelled || j->cancel_flag) {
@@ -2029,7 +2025,7 @@ static void *online_job_worker(void *arg) {
         snprintf(j->stage_detail, sizeof(j->stage_detail), "%s", j->error);
     }
     j->thread_active = false;
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
     return NULL;
 }
 
@@ -2054,7 +2050,7 @@ int st_online_job_start(
         return -1;
     }
 
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     int slot = -1;
     long long oldest_done = 0;
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
@@ -2065,7 +2061,7 @@ int st_online_job_start(
         }
     }
     if (slot < 0) {
-        pthread_mutex_unlock(&g_jobs_lock);
+        st_mutex_unlock(&g_jobs_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Too many concurrent analysis jobs running.");
         return -1;
     }
@@ -2075,9 +2071,7 @@ int st_online_job_start(
     memset(j, 0, sizeof(*j));
     j->in_use = true;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t r = ((uint64_t)ts.tv_sec << 16) ^ (uint64_t)ts.tv_nsec ^ (++g_job_seq);
+    uint64_t r = st_realtime_entropy_u64() ^ (++g_job_seq);
     snprintf(j->job_id, sizeof(j->job_id), "job_%012" PRIx64, r & UINT64_C(0xFFFFFFFFFFFF));
     snprintf(j->status, sizeof(j->status), "queued");
     snprintf(j->stage, sizeof(j->stage), "processing_document");
@@ -2099,29 +2093,25 @@ int st_online_job_start(
     }
     j->thread_active = true;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int prc = pthread_create(&j->thread, &attr, online_job_worker, j);
-    pthread_attr_destroy(&attr);
+    int prc = st_thread_create_detached(online_job_worker, j);
 
     if (prc != 0) {
         j->thread_active = false;
         job_clear_data(j);
         j->in_use = false;
-        pthread_mutex_unlock(&g_jobs_lock);
+        st_mutex_unlock(&g_jobs_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Failed spawning background analysis worker thread.");
         return -1;
     }
 
     if (out_job_id && out_job_id_sz > 0) snprintf(out_job_id, out_job_id_sz, "%s", j->job_id);
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
     return 0;
 }
 
 cJSON *st_online_job_status_json(const char *job_id) {
     if (!job_id || !*job_id) return NULL;
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     StOnlineJob *j = NULL;
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
         if (g_jobs[i].in_use && strcmp(g_jobs[i].job_id, job_id) == 0) {
@@ -2130,7 +2120,7 @@ cJSON *st_online_job_status_json(const char *job_id) {
         }
     }
     if (!j) {
-        pthread_mutex_unlock(&g_jobs_lock);
+        st_mutex_unlock(&g_jobs_lock);
         return NULL;
     }
 
@@ -2155,13 +2145,13 @@ cJSON *st_online_job_status_json(const char *job_id) {
         if (rep) cJSON_AddItemToObject(o, "report", rep);
     }
 
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
     return o;
 }
 
 bool st_online_job_cancel(const char *job_id) {
     if (!job_id || !*job_id) return false;
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     bool found = false;
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
         if (g_jobs[i].in_use && strcmp(g_jobs[i].job_id, job_id) == 0) {
@@ -2170,37 +2160,36 @@ bool st_online_job_cancel(const char *job_id) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
     return found;
 }
 
 void st_online_jobs_shutdown(void) {
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
         if (g_jobs[i].in_use && g_jobs[i].thread_active) {
             g_jobs[i].cancel_flag = 1;
         }
     }
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
 
-    struct timespec ts = { 0, 50000000L };
     for (int wait = 0; wait < 40; wait++) {
         bool any = false;
-        pthread_mutex_lock(&g_jobs_lock);
+        st_mutex_lock(&g_jobs_lock);
         for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
             if (g_jobs[i].in_use && g_jobs[i].thread_active) any = true;
         }
-        pthread_mutex_unlock(&g_jobs_lock);
+        st_mutex_unlock(&g_jobs_lock);
         if (!any) break;
-        nanosleep(&ts, NULL);
+        st_sleep_ms(50);
     }
 
-    pthread_mutex_lock(&g_jobs_lock);
+    st_mutex_lock(&g_jobs_lock);
     for (int i = 0; i < ST_MAX_ONLINE_JOBS; i++) {
         if (g_jobs[i].in_use && !g_jobs[i].thread_active) {
             job_clear_data(&g_jobs[i]);
             g_jobs[i].in_use = false;
         }
     }
-    pthread_mutex_unlock(&g_jobs_lock);
+    st_mutex_unlock(&g_jobs_lock);
 }

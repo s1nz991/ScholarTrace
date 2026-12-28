@@ -3,6 +3,7 @@
 #include "st_similarity.h"
 #include "st_intervals.h"
 #include "st_merge_sort.h"
+#include "st_platform.h"
 #include "st_rolling_hash.h"
 #include "st_winnowing.h"
 
@@ -14,9 +15,7 @@
 #include <time.h>
 
 static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    return st_monotonic_ms_f64();
 }
 
 static double safe_percent(size_t numerator, size_t denominator) {

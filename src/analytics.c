@@ -771,6 +771,26 @@ static void make_preview(const char *text, size_t cs, size_t ce, char *out, size
             prev_ws = false;
         }
     }
+    /* Trim any incomplete trailing UTF-8 multi-byte sequence so JSON output is always valid UTF-8 */
+    if (w > 0) {
+        size_t cont = 0;
+        while (cont < w && cont < 4 && (((unsigned char)out[w - 1 - cont] & 0xC0u) == 0x80u)) {
+            cont++;
+        }
+        if (cont < w) {
+            unsigned char lead = (unsigned char)out[w - 1 - cont];
+            size_t expected = 1;
+            if ((lead & 0xE0u) == 0xC0u) expected = 2;
+            else if ((lead & 0xF0u) == 0xE0u) expected = 3;
+            else if ((lead & 0xF8u) == 0xF0u) expected = 4;
+            else if ((lead & 0x80u) != 0) expected = 99; /* stray invalid lead */
+            if (cont + 1 < expected) {
+                w -= (cont + 1);
+            }
+        } else {
+            w = 0;
+        }
+    }
     while (w > 0 && out[w - 1] == ' ') w--;
     if (truncated && w + 3 < out_sz) {
         out[w++] = '.';

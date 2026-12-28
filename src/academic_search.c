@@ -3,6 +3,7 @@
 #include "st_academic_search.h"
 #include "st_http_client.h"
 #include "st_merge_sort.h"
+#include "st_platform.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -10,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 /* ============================================================================
  * Helpers & Memory Management

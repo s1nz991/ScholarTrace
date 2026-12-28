@@ -1,9 +1,14 @@
 # Compiled C build artifacts
 build/
+build-win/
 *.o
 *.a
+*.lib
+*.pdb
 *.out
 scholartrace
+scholartrace.exe
+ScholarTrace-Windows-*.zip
 
 # Local toolchain binaries & optional Python semantic venv
 .tools/
@@ -17,8 +22,9 @@ frontend/dist/
 frontend/.vite/
 npm-debug.log*
 
-# Generated databases, uploaded submissions, and downloaded PDFs
+# Generated databases, migration backups, uploaded submissions, and downloaded PDFs
 *.db
+*.db.pre_migration_*.bak
 *.sqlite
 *.sqlite3
 *.db-journal

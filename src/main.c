@@ -5,6 +5,7 @@
 #include "st_doc_parser.h"
 #include "st_http_server.h"
 #include "st_online_analysis.h"
+#include "st_platform.h"
 #include "st_report.h"
 #include "st_repository.h"
 #include "st_similarity.h"
@@ -15,9 +16,7 @@
 #include <time.h>
 
 static double st_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+    return st_monotonic_ms_f64();
 }
 
 static size_t split_csv_opt(const char *csv, char buf[][40], const char **ptrs, size_t max_items) {

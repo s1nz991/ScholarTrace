@@ -12,6 +12,7 @@
 #include "st_merge_sort.h"
 #include "st_online_analysis.h"
 #include "st_passage_matcher.h"
+#include "st_platform.h"
 #include "st_reference_extractor.h"
 #include "st_report.h"
 #include "st_repository.h"
@@ -23,11 +24,25 @@
 #include "sqlite3.h"
 
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+
+static int make_temp_db_paths(const char *tag, char *db_path, size_t db_sz, char *papers_dir, size_t p_sz) {
+    if (st_create_temp_file(tag, db_path, db_sz) != 0) return -1;
+    st_unlink_file(db_path);
+    snprintf(papers_dir, p_sz, "%s_papers", db_path);
+    return 0;
+}
+
+static void st_test_setenv(const char *k, const char *v) {
+#ifdef _WIN32
+    _putenv_s(k, v ? v : "");
+#else
+    if (v) setenv(k, v, 1);
+    else unsetenv(k);
+#endif
+}
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -464,11 +479,8 @@ static size_t build_minimal_3page_pdf(char *buf, size_t cap, const char *p1, con
 
 /* Test 14, 15, 16: Multi-page PDF parsing, SQLite insert/delete, and persistence recovery across restart */
 static int test_14_15_16_pdf_pages_sqlite_and_restart_recovery(void) {
-    char db_path[] = "/tmp/st_test_db_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "temp db created");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("std", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db created");
 
     char pdf_buf[8192];
     const char *p1 = "Page one introduces foundational graph algorithms and breadth first traversal.";
@@ -482,7 +494,7 @@ static int test_14_15_16_pdf_pages_sqlite_and_restart_recovery(void) {
     ASSERT_TRUE(parsed_ref.page_count == 3, "3 PDF pages extracted via pdftotext");
 
     /* Lifecycle #1: open SQLite repo, add PDF paper, close repo */
-    StRepository *repo1 = st_repo_open(db_path, "/tmp/st_test_papers", 5, 4, err, sizeof(err));
+    StRepository *repo1 = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo1 != NULL, err);
     char paper_id[64] = {0};
     ASSERT_TRUE(st_repo_add_paper(repo1, &parsed_ref, "Multipage PDF Ref", "Alice, Bob", 1, 2024,
@@ -493,7 +505,7 @@ static int test_14_15_16_pdf_pages_sqlite_and_restart_recovery(void) {
     st_repo_close(repo1);
 
     /* Lifecycle #2 (simulated restart): reopen brand new repository from same SQLite DB */
-    StRepository *repo2 = st_repo_open(db_path, "/tmp/st_test_papers", 5, 4, err, sizeof(err));
+    StRepository *repo2 = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo2 != NULL, "reopened after restart");
     ASSERT_TRUE(st_index_document_count(st_repo_get_index(repo2)) == 1, "1 paper recovered");
     ASSERT_TRUE(st_index_unique_fingerprint_count(st_repo_get_index(repo2)) > 0, "fingerprints recovered");
@@ -521,7 +533,7 @@ static int test_14_15_16_pdf_pages_sqlite_and_restart_recovery(void) {
     st_similarity_result_free(&res2);
     st_tokenized_doc_free(&q);
     st_repo_close(repo2);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
@@ -713,14 +725,11 @@ static int test_19_docx_ssrf_security_exclusions_and_mergesort(void) {
 
 /* Test 20: Analytics calculation accuracy — empty, 0%, 100%, distribution = 100%, hydration */
 static int test_20_analytics_accuracy_and_distribution(void) {
-    char db_path[] = "/tmp/st_test_m1_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("sm1", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_m1", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     const char *ref_text =
@@ -797,20 +806,17 @@ static int test_20_analytics_accuracy_and_distribution(void) {
     st_tokenized_doc_free(&qempty);
 
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
 /* Test 21: Overlapping sources non-additive accounting + exact paragraph boundary percentages */
 static int test_21_overlapping_sources_and_paragraph_boundaries(void) {
-    char db_path[] = "/tmp/st_test_ov_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("sov", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_ov", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     const char *shared_para =
@@ -865,7 +871,7 @@ static int test_21_overlapping_sources_and_paragraph_boundaries(void) {
     st_similarity_result_free(&res);
     st_tokenized_doc_free(&q);
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
@@ -1029,14 +1035,11 @@ static int test_24_deduplication_and_duplicate_imports(void) {
     st_discovered_paper_free(&cands[0]);
 
     /* Local repository duplicate import deduplication (DOI + content checksum) */
-    char db_path[] = "/tmp/st_test_dup_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("sdp", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_dup", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     const char *body = "Gradient checkpointing reduces peak activation memory during neural network backpropagation.";
@@ -1069,7 +1072,7 @@ static int test_24_deduplication_and_duplicate_imports(void) {
     st_parsed_doc_free(&p1);
     st_parsed_doc_free(&p2);
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
@@ -1098,12 +1101,9 @@ static int test_25_security_ssrf_mime_and_unavailable_fulltext(void) {
     ASSERT_TRUE(st_detect_valid_fulltext_format(html_paywall, sizeof(html_paywall) - 1, "application/pdf") == NULL, "reject mislabeled HTML");
 
     /* Unavailable full text returns full_text_unavailable and does NOT index abstract */
-    char db_path[] = "/tmp/st_test_unavail_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_unavail", 5, 4, err, sizeof(err));
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("sun", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     StDiscoveredPaper closed;
@@ -1122,17 +1122,14 @@ static int test_25_security_ssrf_mime_and_unavailable_fulltext(void) {
 
     st_discovered_paper_free(&closed);
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
 /* Test 26: V1 -> V2 SQLite migration preservation + History Analytics (empty, single, multi) */
 static int test_26_database_v1_to_v2_migration_and_history_analytics(void) {
-    char db_path[] = "/tmp/st_test_mig_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("smg", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
     /* Create an authentic V1 schema DB manually (NO V2 columns!) */
     sqlite3 *raw = NULL;
@@ -1158,7 +1155,7 @@ static int test_26_database_v1_to_v2_migration_and_history_analytics(void) {
 
     /* Open with V2 engine — must auto-migrate safely and preserve paper_v1 */
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_mig", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
     const StPaperRecord *rec = st_repo_find_paper(repo, "paper_v1");
     ASSERT_TRUE(rec != NULL, "legacy paper preserved");
@@ -1198,20 +1195,17 @@ static int test_26_database_v1_to_v2_migration_and_history_analytics(void) {
     cJSON_Delete(ha2);
 
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
     return 0;
 }
 
 /* Test 27: Consent enforcement, cooperative cancellation, and local-only baseline regression */
 static int test_27_online_consent_cancellation_and_offline_regression(void) {
-    char db_path[] = "/tmp/st_test_onl_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("son", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_onl", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     const char *sample = "Scaled dot product attention computes weighted averages of value vectors across sequence positions.";
@@ -1233,7 +1227,7 @@ static int test_27_online_consent_cancellation_and_offline_regression(void) {
 
     st_parsed_doc_free(&p);
     st_repo_close(repo);
-    unlink(db_path);
+    st_unlink_file(db_path);
 
     /* 3. Offline local baseline regression check against real local DB if present */
     if (access("data/scholartrace.db", R_OK) == 0 && access("data/fixtures/synthetic_demo_submission.txt", R_OK) == 0) {
@@ -1371,16 +1365,13 @@ static void *concurrent_analyzer_thread(void *arg) {
 
 /* Test 29: Bounded LRU tokenized cache, V2.1 bulk checkpoints, crash recovery, and thread safety */
 static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
-    char db_path[] = "/tmp/st_test_v21_XXXXXX";
-    int fd = mkstemp(db_path);
-    ASSERT_TRUE(fd >= 0, "mkstemp");
-    close(fd);
-    unlink(db_path);
+    char db_path[512], papers_dir[540];
+    ASSERT_TRUE(make_temp_db_paths("sv2", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
-    setenv("SCHOLARTRACE_DOC_LRU_CAP", "8", 1);
+    st_test_setenv("SCHOLARTRACE_DOC_LRU_CAP", "8");
 
     char err[256] = {0};
-    StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_v21", 5, 4, err, sizeof(err));
+    StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, err);
 
     /* Insert 24 distinct papers (3x LRU cap of 8) */
@@ -1437,8 +1428,8 @@ static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
 
     /* Thread safety: run concurrent analyzer while main thread inserts 6 more papers */
     StConcurrentCtx cctx = { repo, 0 };
-    pthread_t tid;
-    ASSERT_TRUE(pthread_create(&tid, NULL, concurrent_analyzer_thread, &cctx) == 0, "spawn analyzer thread");
+    st_thread_t tid;
+    ASSERT_TRUE(st_thread_create(&tid, concurrent_analyzer_thread, &cctx) == 0, "spawn analyzer thread");
     for (int i = 24; i < 30; i++) {
         char body[384];
         snprintf(body, sizeof(body),
@@ -1460,7 +1451,7 @@ static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
         ASSERT_TRUE(st_repo_add_paper_v2(repo, &pd, &ap, &dup, pid, sizeof(pid), err, sizeof(err)) == 0, "concurrent insert ok");
         st_parsed_doc_free(&pd);
     }
-    pthread_join(tid, NULL);
+    st_thread_join(tid);
     ASSERT_TRUE(cctx.errors == 0, "zero errors during concurrent analysis + indexing");
 
     /* Bulk checkpoint + seen ledger + crash recovery ("running" -> "interrupted" on reopen) */
@@ -1478,7 +1469,7 @@ static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
     st_repo_close(repo);
 
     /* Re-open DB: stale 'running' job MUST automatically recover to 'interrupted' */
-    repo = st_repo_open(db_path, "/tmp/st_test_papers_v21", 5, 4, err, sizeof(err));
+    repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
     ASSERT_TRUE(repo != NULL, "reopen v21 repo");
     cJSON *job = st_repo_bulk_job_load_json(repo, "bulk_crash_test");
     ASSERT_TRUE(job != NULL, "loaded recovered job");
@@ -1494,8 +1485,8 @@ static int test_29_lru_bounded_cache_checkpoints_and_thread_safety(void) {
     cJSON_Delete(meta);
 
     st_repo_close(repo);
-    unsetenv("SCHOLARTRACE_DOC_LRU_CAP");
-    unlink(db_path);
+    st_test_setenv("SCHOLARTRACE_DOC_LRU_CAP", NULL);
+    st_unlink_file(db_path);
     return 0;
 }
 
@@ -1631,14 +1622,11 @@ static int test_30_false_positive_stopword_and_coherence_regressions(void) {
     /* 6. Report highlights, source percentages, paragraph analytics, and heatmaps must agree
      *    across exact copy, lightly modified copy, and original boilerplate paragraph */
     {
-        char db_path[] = "/tmp/st_test_fp_agree_XXXXXX";
-        int fd = mkstemp(db_path);
-        ASSERT_TRUE(fd >= 0, "mkstemp");
-        close(fd);
-        unlink(db_path);
+        char db_path[512], papers_dir[540];
+        ASSERT_TRUE(make_temp_db_paths("sfp", db_path, sizeof(db_path), papers_dir, sizeof(papers_dir)) == 0, "temp db");
 
         char err[256] = {0};
-        StRepository *repo = st_repo_open(db_path, "/tmp/st_test_papers_fp", 5, 4, err, sizeof(err));
+        StRepository *repo = st_repo_open(db_path, papers_dir, 5, 4, err, sizeof(err));
         ASSERT_TRUE(repo != NULL, err);
 
         const char *ref_doc =
@@ -1739,7 +1727,7 @@ static int test_30_false_positive_stopword_and_coherence_regressions(void) {
         st_similarity_result_free(&analysis);
         st_tokenized_doc_free(&qdoc);
         st_repo_close(repo);
-        unlink(db_path);
+        st_unlink_file(db_path);
     }
 
     return 0;

@@ -4,6 +4,7 @@
 #include "st_intervals.h"
 #include "st_merge_sort.h"
 #include "st_passage_matcher.h"
+#include "st_platform.h"
 #include "st_tokenizer.h"
 
 #include <errno.h>
@@ -14,11 +15,7 @@
 #include <sys/stat.h>
 #include <time.h>
 
-#ifdef _WIN32
-#include <io.h>
-#include <process.h>
-#include <windows.h>
-#else
+#ifndef _WIN32
 #include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -34,9 +31,7 @@ void st_hybrid_enrichment_free(StHybridEnrichment *enr) {
 
 #ifndef _WIN32
 static long long mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    return st_monotonic_ms();
 }
 #endif
 
@@ -369,11 +364,9 @@ int st_run_hybrid_nlp_enrichment(
     }
 
 #ifdef _WIN32
-    char tmp_dir[MAX_PATH];
-    if (!GetTempPathA(MAX_PATH, tmp_dir)) snprintf(tmp_dir, sizeof(tmp_dir), ".");
     char in_path[MAX_PATH], out_path[MAX_PATH];
-    if (!GetTempFileNameA(tmp_dir, "sti", 0, in_path) ||
-        !GetTempFileNameA(tmp_dir, "sto", 0, out_path)) {
+    if (st_create_temp_file("sti", in_path, sizeof(in_path)) != 0 ||
+        st_create_temp_file("sto", out_path, sizeof(out_path)) != 0) {
         cJSON_Delete(inp);
         return -1;
     }
@@ -387,13 +380,15 @@ int st_run_hybrid_nlp_enrichment(
     free(in_str);
 
     const char *argv[7] = { py_bin, script_path, "--input", in_path, "--output", out_path, NULL };
-    int rc = _spawnvp(_P_WAIT, py_bin, (const char *const *)argv);
+    int exit_code = -1;
+    bool timed_out = false, cancelled = false;
+    int prc = st_win32_run_process(argv, NULL, NULL, timeout_sec > 0 ? timeout_sec : 90,
+                                   cancel_flag, &exit_code, &timed_out, &cancelled);
     remove(in_path);
-    if (rc != 0) {
+    if (prc != 0 || exit_code != 0) {
         remove(out_path);
-        return 0;
+        return 0; /* Graceful degradation: keep C17 lexical results */
     }
-    (void)timeout_sec;
 #else
     char in_path[] = "/tmp/st_hybrid_in_XXXXXX";
     char out_path[] = "/tmp/st_hybrid_out_XXXXXX";

@@ -8,6 +8,7 @@
 #include "st_fulltext_retriever.h"
 #include "st_hybrid_engine.h"
 #include "st_online_analysis.h"
+#include "st_platform.h"
 #include "st_report.h"
 #include "st_similarity.h"
 #include "civetweb.h"
@@ -18,9 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
-#include <unistd.h>
 
 static volatile sig_atomic_t g_stop_server = 0;
 
@@ -1422,6 +1421,8 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
         "num_threads", "8",
         "enable_directory_listing", "no",
         "index_files", "index.html",
+        "static_file_max_age", "0",
+        "additional_header", "Cache-Control: no-cache, must-revalidate",
         NULL
     };
 
@@ -1459,9 +1460,8 @@ int st_http_server_run(StRepository *repo, const char *web_dir, int port) {
     printf("========================================================================\n");
     fflush(stdout);
 
-    struct timespec sleep_ts = { 0, 100000000L }; /* 100 ms */
     while (!g_stop_server) {
-        nanosleep(&sleep_ts, NULL);
+        st_sleep_ms(100);
     }
 
     printf("\nShutting down ScholarTrace C17 server...\n");

@@ -4,17 +4,15 @@
 #include "st_academic_search.h"
 #include "st_fulltext_retriever.h"
 #include "st_http_client.h"
+#include "st_platform.h"
 
 #include <ctype.h>
 #include <inttypes.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <time.h>
-#include <unistd.h>
 
 /* ============================================================================
  * 1. Curated 10-Discipline Academic Taxonomy & Multi-Query Definitions
@@ -212,15 +210,13 @@ static const StDisciplineDef *find_discipline(const char *id) {
 }
 
 static long long now_mono_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    return st_monotonic_ms();
 }
 
 static void utc_iso8601(char *buf, size_t sz) {
     time_t now = time(NULL);
     struct tm tm_utc;
-    gmtime_r(&now, &tm_utc);
+    st_gmtime_utc(&now, &tm_utc);
     strftime(buf, sz, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
 }
 
@@ -277,10 +273,10 @@ typedef struct {
 
     volatile int pause_flag;
     volatile int cancel_flag;
-    pthread_t thread;
+    st_thread_t thread;
 } StBulkJobState;
 
-static pthread_mutex_t g_bulk_lock = PTHREAD_MUTEX_INITIALIZER;
+static st_mutex_t g_bulk_lock = ST_MUTEX_INITIALIZER;
 static StBulkJobState g_bulk;
 static unsigned int g_bulk_seq = 0;
 
@@ -352,12 +348,12 @@ static void save_checkpoint_locked(void) {
     int fail = g_bulk.failed_count;
     int dup = g_bulk.duplicate_count;
 
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
     st_repo_bulk_job_save(
         repo, job_id, status, target, sub_j, prv_j,
         disc, dl, idx, fail, dup, cur_j, started, updated, elapsed, lerr[0] ? lerr : NULL
     );
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
 
     free(sub_j);
     free(prv_j);
@@ -395,7 +391,7 @@ typedef struct {
     size_t item_count;
     char subject[40];
     int max_disk_mb;
-    pthread_mutex_t queue_lock;
+    st_mutex_t queue_lock;
     size_t next_idx;
     volatile int *stop_flag;
     int target_remaining;
@@ -410,39 +406,39 @@ static void *batch_worker_fn(void *arg) {
     StBatchWork *bw = (StBatchWork *)arg;
 
     for (;;) {
-        pthread_mutex_lock(&bw->queue_lock);
+        st_mutex_lock(&bw->queue_lock);
         if (g_bulk.pause_flag || g_bulk.cancel_flag ||
             (bw->stop_flag && *bw->stop_flag) || bw->disk_full ||
             bw->batch_indexed >= bw->target_remaining || bw->next_idx >= bw->item_count) {
-            pthread_mutex_unlock(&bw->queue_lock);
+            st_mutex_unlock(&bw->queue_lock);
             break;
         }
         size_t my_idx = bw->next_idx++;
-        pthread_mutex_unlock(&bw->queue_lock);
+        st_mutex_unlock(&bw->queue_lock);
 
         const StDiscoveredPaper *cand = &bw->items[my_idx];
         char seen_key[65];
         compute_candidate_seen_key(cand, seen_key);
 
         if (st_repo_bulk_seen_exists(bw->repo, seen_key)) {
-            pthread_mutex_lock(&bw->queue_lock);
+            st_mutex_lock(&bw->queue_lock);
             bw->batch_duplicates++;
-            pthread_mutex_unlock(&bw->queue_lock);
-            pthread_mutex_lock(&g_bulk_lock);
+            st_mutex_unlock(&bw->queue_lock);
+            st_mutex_lock(&g_bulk_lock);
             g_bulk.duplicate_count++;
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             continue;
         }
 
         /* Skip non-full-text records immediately without counting as indexed */
         if (!cand->pdf_url && !cand->arxiv_id && !cand->fulltext_xml_url && !cand->inline_full_text) {
             st_repo_bulk_seen_mark(bw->repo, seen_key, cand->provider, "unavailable");
-            pthread_mutex_lock(&bw->queue_lock);
+            st_mutex_lock(&bw->queue_lock);
             bw->batch_failed++;
-            pthread_mutex_unlock(&bw->queue_lock);
-            pthread_mutex_lock(&g_bulk_lock);
+            st_mutex_unlock(&bw->queue_lock);
+            st_mutex_lock(&g_bulk_lock);
             g_bulk.failed_count++;
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             continue;
         }
 
@@ -464,22 +460,22 @@ static void *batch_worker_fn(void *arg) {
             break;
         }
 
-        pthread_mutex_lock(&bw->queue_lock);
+        st_mutex_lock(&bw->queue_lock);
         if (rc == 0 && ro.success) {
             if (ro.was_already_indexed) {
                 bw->batch_duplicates++;
-                pthread_mutex_unlock(&bw->queue_lock);
+                st_mutex_unlock(&bw->queue_lock);
                 st_repo_bulk_seen_mark(bw->repo, seen_key, cand->provider, "duplicate");
-                pthread_mutex_lock(&g_bulk_lock);
+                st_mutex_lock(&g_bulk_lock);
                 g_bulk.duplicate_count++;
-                pthread_mutex_unlock(&g_bulk_lock);
+                st_mutex_unlock(&g_bulk_lock);
             } else {
                 bw->batch_downloaded++;
                 bw->batch_indexed++;
-                pthread_mutex_unlock(&bw->queue_lock);
+                st_mutex_unlock(&bw->queue_lock);
                 st_repo_bulk_seen_mark(bw->repo, seen_key, cand->provider, "indexed");
 
-                pthread_mutex_lock(&g_bulk_lock);
+                st_mutex_lock(&g_bulk_lock);
                 g_bulk.downloaded_count++;
                 g_bulk.indexed_count++;
                 char ev[200];
@@ -487,19 +483,19 @@ static void *batch_worker_fn(void *arg) {
                          bw->subject, cand->provider ? cand->provider : "oa",
                          ro.extracted_tokens, cand->title ? cand->title : "Paper");
                 bulk_push_event_locked(ev);
-                pthread_mutex_unlock(&g_bulk_lock);
+                st_mutex_unlock(&g_bulk_lock);
             }
         } else {
             bw->batch_failed++;
             if (strstr(ro.message, "disk budget") != NULL) {
                 bw->disk_full = true;
             }
-            pthread_mutex_unlock(&bw->queue_lock);
+            st_mutex_unlock(&bw->queue_lock);
             st_repo_bulk_seen_mark(bw->repo, seen_key, cand->provider,
                                    ro.full_text_unavailable ? "unavailable" : "failed");
-            pthread_mutex_lock(&g_bulk_lock);
+            st_mutex_lock(&g_bulk_lock);
             g_bulk.failed_count++;
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
         }
     }
     return NULL;
@@ -513,7 +509,7 @@ static void *bulk_coordinator_thread(void *arg) {
     (void)arg;
     volatile int local_stop = 0;
 
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     snprintf(g_bulk.status, sizeof(g_bulk.status), "running");
     g_bulk.session_start_ms = now_mono_ms();
     g_bulk.session_indexed_start = g_bulk.indexed_count;
@@ -527,16 +523,16 @@ static void *bulk_coordinator_thread(void *arg) {
     if (workers > 6) workers = 6;
     size_t n_subj = g_bulk.subject_count;
     size_t n_prov = g_bulk.provider_count;
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
 
     size_t round_cursor = 0;
     size_t total_slots = n_subj * n_prov;
     int empty_rounds = 0;
 
     while (true) {
-        pthread_mutex_lock(&g_bulk_lock);
+        st_mutex_lock(&g_bulk_lock);
         if (should_stop_bulk() || g_bulk.indexed_count >= target) {
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             break;
         }
 
@@ -560,21 +556,21 @@ static void *bulk_coordinator_thread(void *arg) {
             snprintf(g_bulk.last_error, sizeof(g_bulk.last_error),
                      "All selected providers and subject queries were exhausted or unreachable.");
             bulk_push_event_locked(g_bulk.last_error);
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             break;
         }
 
         const StDisciplineDef *disc = find_discipline(g_bulk.subjects[s_idx]);
         if (!disc) {
             g_bulk.cursors[s_idx][p_idx].exhausted = true;
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             continue;
         }
 
         StSlotCursor cur = g_bulk.cursors[s_idx][p_idx];
         if ((size_t)cur.query_idx >= disc->query_count) {
             g_bulk.cursors[s_idx][p_idx].exhausted = true;
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             continue;
         }
         if (cur.page < 1) cur.page = 1;
@@ -586,7 +582,7 @@ static void *bulk_coordinator_thread(void *arg) {
         snprintf(g_bulk.active_subject, sizeof(g_bulk.active_subject), "%s", disc->label);
         snprintf(g_bulk.active_provider, sizeof(g_bulk.active_provider), "%s", prov_id);
         int remaining_needed = target - g_bulk.indexed_count;
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
 
         /* Query provider for a batch of open-access candidates */
         StSearchRequest sreq;
@@ -606,7 +602,7 @@ static void *bulk_coordinator_thread(void *arg) {
         int src = st_academic_search(repo, &sreq, &local_stop, &sr);
 
         /* Advance cursor for this (subject, provider) */
-        pthread_mutex_lock(&g_bulk_lock);
+        st_mutex_lock(&g_bulk_lock);
         if (src != 0 || sr.incomplete) {
             g_bulk.prov_consec_failures[p_idx]++;
             if (sr.warnings_count > 0) {
@@ -635,7 +631,7 @@ static void *bulk_coordinator_thread(void *arg) {
             g_bulk.cursors[s_idx][p_idx].page = cur.page + 1;
         }
         g_bulk.discovered_count += (int)sr.count;
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
 
         if (sr.count == 0) {
             st_search_response_free(&sr);
@@ -660,7 +656,7 @@ static void *bulk_coordinator_thread(void *arg) {
         bw.item_count = cand_count;
         snprintf(bw.subject, sizeof(bw.subject), "%s", subj_id);
         bw.max_disk_mb = max_disk_mb;
-        pthread_mutex_init(&bw.queue_lock, NULL);
+        st_mutex_init(&bw.queue_lock);
         bw.target_remaining = remaining_needed;
         /* Point worker stop_flag at cancel_flag (and poll pause_flag via local bridge) */
         bw.stop_flag = &g_bulk.cancel_flag;
@@ -673,32 +669,32 @@ static void *bulk_coordinator_thread(void *arg) {
         /* If pause_flag is set, use pause_flag as stop signal too */
         if (g_bulk.pause_flag) bw.stop_flag = &g_bulk.pause_flag;
 
-        pthread_t tids[6];
+        st_thread_t tids[6];
         for (int t = 0; t < n_threads; t++) {
-            pthread_create(&tids[t], NULL, batch_worker_fn, &bw);
+            st_thread_create(&tids[t], batch_worker_fn, &bw);
         }
         for (int t = 0; t < n_threads; t++) {
-            pthread_join(tids[t], NULL);
+            st_thread_join(tids[t]);
         }
-        pthread_mutex_destroy(&bw.queue_lock);
+        st_mutex_destroy(&bw.queue_lock);
 
         for (size_t i = 0; i < cand_count; i++) st_discovered_paper_free(&cands[i]);
         free(cands);
 
-        pthread_mutex_lock(&g_bulk_lock);
+        st_mutex_lock(&g_bulk_lock);
         if (bw.disk_full) {
             snprintf(g_bulk.last_error, sizeof(g_bulk.last_error),
                      "Stopped: local storage reached configured limit (%d MB).", max_disk_mb);
             bulk_push_event_locked(g_bulk.last_error);
             save_checkpoint_locked();
-            pthread_mutex_unlock(&g_bulk_lock);
+            st_mutex_unlock(&g_bulk_lock);
             break;
         }
         save_checkpoint_locked();
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
     }
 
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     g_bulk.base_elapsed_ms += (g_bulk.session_start_ms > 0 ? (now_mono_ms() - g_bulk.session_start_ms) : 0);
     g_bulk.session_start_ms = 0;
     if (g_bulk.cancel_flag) {
@@ -717,7 +713,7 @@ static void *bulk_coordinator_thread(void *arg) {
     }
     save_checkpoint_locked();
     g_bulk.thread_running = false;
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
     return NULL;
 }
 
@@ -777,9 +773,9 @@ int st_bulk_import_start(
     StOnlineConfig cfg;
     st_load_online_config(&cfg);
 
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (g_bulk.thread_running) {
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "A bulk import job is already running. Pause or cancel it first.");
         return -1;
     }
@@ -791,9 +787,7 @@ int st_bulk_import_start(
     g_bulk.max_disk_mb = opts->max_disk_mb > 0 ? opts->max_disk_mb : cfg.bulk_max_disk_mb;
     g_bulk.worker_threads = opts->worker_threads > 0 ? opts->worker_threads : cfg.bulk_workers;
 
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t r = ((uint64_t)ts.tv_sec << 16) ^ (uint64_t)ts.tv_nsec ^ (++g_bulk_seq);
+    uint64_t r = st_realtime_entropy_u64() ^ (++g_bulk_seq);
     snprintf(g_bulk.job_id, sizeof(g_bulk.job_id), "bulk_%012" PRIx64, r & UINT64_C(0xFFFFFFFFFFFF));
     snprintf(g_bulk.status, sizeof(g_bulk.status), "running");
     utc_iso8601(g_bulk.started_at, sizeof(g_bulk.started_at));
@@ -843,53 +837,49 @@ int st_bulk_import_start(
     bulk_push_event_locked(ev);
     g_bulk.thread_running = true;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int prc = pthread_create(&g_bulk.thread, &attr, bulk_coordinator_thread, NULL);
-    pthread_attr_destroy(&attr);
+    int prc = st_thread_create_detached(bulk_coordinator_thread, NULL);
 
     if (prc != 0) {
         g_bulk.thread_running = false;
         g_bulk.active = false;
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Failed spawning bulk importer thread.");
         return -1;
     }
 
     if (out_job_id && out_job_id_sz > 0) snprintf(out_job_id, out_job_id_sz, "%s", g_bulk.job_id);
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
     return 0;
 }
 
 int st_bulk_import_pause(StRepository *repo, const char *job_id, char *err_buf, size_t err_sz) {
     (void)repo;
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (!g_bulk.thread_running) {
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "No bulk import job is currently running.");
         return -1;
     }
     if (job_id && *job_id && strcmp(g_bulk.job_id, job_id) != 0) {
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Specified bulk job is not active.");
         return -1;
     }
     g_bulk.pause_flag = 1;
     bulk_push_event_locked("Pause requested — finishing in-flight downloads and saving checkpoint...");
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
     return 0;
 }
 
 int st_bulk_import_cancel(StRepository *repo, const char *job_id, char *err_buf, size_t err_sz) {
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (g_bulk.thread_running && (!job_id || !*job_id || strcmp(g_bulk.job_id, job_id) == 0)) {
         g_bulk.cancel_flag = 1;
         bulk_push_event_locked("Cancellation requested...");
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         return 0;
     }
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
 
     /* If paused/interrupted in SQLite, mark cancelled directly */
     if (repo && job_id && *job_id) {
@@ -926,13 +916,13 @@ int st_bulk_import_cancel(StRepository *repo, const char *job_id, char *err_buf,
 
 int st_bulk_import_resume(StRepository *repo, const char *job_id, char *err_buf, size_t err_sz) {
     if (!repo) return -1;
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (g_bulk.thread_running) {
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "A bulk import job is already running.");
         return -1;
     }
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
 
     char target_jid[64] = {0};
     if (job_id && *job_id) {
@@ -968,7 +958,7 @@ int st_bulk_import_resume(StRepository *repo, const char *job_id, char *err_buf,
     StOnlineConfig cfg;
     st_load_online_config(&cfg);
 
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     memset(&g_bulk, 0, sizeof(g_bulk));
     g_bulk.active = true;
     g_bulk.repo = repo;
@@ -1032,19 +1022,15 @@ int st_bulk_import_resume(StRepository *repo, const char *job_id, char *err_buf,
     bulk_push_event_locked(ev);
     g_bulk.thread_running = true;
 
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    int prc = pthread_create(&g_bulk.thread, &attr, bulk_coordinator_thread, NULL);
-    pthread_attr_destroy(&attr);
+    int prc = st_thread_create_detached(bulk_coordinator_thread, NULL);
     if (prc != 0) {
         g_bulk.thread_running = false;
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (err_buf && err_sz > 0) snprintf(err_buf, err_sz, "Failed spawning resumed bulk importer thread.");
         return -1;
     }
 
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
     return 0;
 }
 
@@ -1069,7 +1055,7 @@ cJSON *st_bulk_import_status_json(StRepository *repo, const char *job_id) {
         }
     }
 
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (g_bulk.active && (!job_id || !*job_id || strcmp(g_bulk.job_id, job_id) == 0)) {
         cJSON *j = cJSON_AddObjectToObject(root, "job");
         cJSON_AddStringToObject(j, "job_id", g_bulk.job_id);
@@ -1114,10 +1100,10 @@ cJSON *st_bulk_import_status_json(StRepository *repo, const char *job_id) {
 
         cJSON *evs = cJSON_AddArrayToObject(j, "recent_events");
         for (size_t i = 0; i < g_bulk.event_count; i++) cJSON_AddItemToArray(evs, cJSON_CreateString(g_bulk.events[i]));
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         return root;
     }
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
 
     /* Fallback to most recent persisted job from SQLite (automatic recovery after restart) */
     if (repo) {
@@ -1168,10 +1154,9 @@ int st_bulk_import_run_cli(
     }
 
     int last_printed_idx = -1;
-    struct timespec ts = { 0, 500000000L }; /* 500 ms */
     for (;;) {
-        nanosleep(&ts, NULL);
-        pthread_mutex_lock(&g_bulk_lock);
+        st_sleep_ms(500);
+        st_mutex_lock(&g_bulk_lock);
         bool running = g_bulk.thread_running;
         int idx = g_bulk.indexed_count;
         int tgt = g_bulk.target_count;
@@ -1184,7 +1169,7 @@ int st_bulk_import_run_cli(
         snprintf(lerr, sizeof(lerr), "%s", g_bulk.last_error);
         long long elapsed_ms = g_bulk.base_elapsed_ms +
                                (g_bulk.session_start_ms > 0 ? (now_mono_ms() - g_bulk.session_start_ms) : 0);
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
 
         if (print_progress && (idx != last_printed_idx || !running)) {
             StStorageStats ss;
@@ -1207,19 +1192,18 @@ int st_bulk_import_run_cli(
 }
 
 void st_bulk_importer_shutdown(void) {
-    pthread_mutex_lock(&g_bulk_lock);
+    st_mutex_lock(&g_bulk_lock);
     if (g_bulk.thread_running) {
         g_bulk.pause_flag = 1;
         g_bulk.cancel_flag = 0;
     }
-    pthread_mutex_unlock(&g_bulk_lock);
+    st_mutex_unlock(&g_bulk_lock);
 
-    struct timespec ts = { 0, 50000000L };
     for (int i = 0; i < 60; i++) {
-        pthread_mutex_lock(&g_bulk_lock);
+        st_mutex_lock(&g_bulk_lock);
         bool running = g_bulk.thread_running;
-        pthread_mutex_unlock(&g_bulk_lock);
+        st_mutex_unlock(&g_bulk_lock);
         if (!running) break;
-        nanosleep(&ts, NULL);
+        st_sleep_ms(50);
     }
 }

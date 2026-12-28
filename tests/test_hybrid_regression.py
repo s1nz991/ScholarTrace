@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "scholartrace"
+BIN = ROOT / ("scholartrace.exe" if os.name == "nt" else "scholartrace")
 
 
 def run_cli(args: List[str], timeout: int = 45) -> subprocess.CompletedProcess:

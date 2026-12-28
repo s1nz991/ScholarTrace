@@ -3,6 +3,7 @@
 #include "st_report.h"
 #include "st_analytics.h"
 #include "st_merge_sort.h"
+#include "st_platform.h"
 #include "st_reference_extractor.h"
 
 #include <ctype.h>
@@ -13,7 +14,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 static const char *DISCLAIMER_TEXT =
     "Similarity scores measure lexical overlap against papers indexed in this local ScholarTrace "
@@ -28,15 +28,13 @@ static const char *HIGHLIGHTING_NOTE =
 static void format_utc_now(char *buf, size_t sz) {
     time_t now = time(NULL);
     struct tm tm_utc;
-    gmtime_r(&now, &tm_utc);
+    st_gmtime_utc(&now, &tm_utc);
     strftime(buf, sz, "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
 }
 
 static void generate_report_id(char *buf, size_t sz) {
     static unsigned int seq = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    uint64_t r = ((uint64_t)ts.tv_sec << 20) ^ (uint64_t)ts.tv_nsec ^ ((uint64_t)getpid() << 10) ^ (++seq);
+    uint64_t r = st_realtime_entropy_u64() ^ ((uint64_t)st_getpid() << 10) ^ (++seq);
     snprintf(buf, sz, "rep_%012" PRIx64, r & UINT64_C(0xFFFFFFFFFFFF));
 }
 

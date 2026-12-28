@@ -2,6 +2,7 @@
 
 #include "st_reference_extractor.h"
 #include "st_analytics.h"
+#include "st_platform.h"
 #include "st_repository.h"
 #include "st_tokenizer.h"
 #include "st_types.h"
@@ -10,7 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 
 void st_extracted_refs_free(StExtractedRef *refs, size_t count) {
     if (!refs) return;

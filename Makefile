@@ -1,4 +1,8 @@
-# Use system gcc if available; otherwise fall back to local bundled zig cc
+# Cross-platform Makefile for Ubuntu/Linux and native Windows (MinGW-w64 / MSYS2 / Zig)
+ifeq ($(OS),Windows_NT)
+  WIN32 := 1
+endif
+
 ifeq ($(origin CC), default)
   ifneq ($(shell command -v gcc 2>/dev/null),)
     CC := gcc
@@ -6,13 +10,21 @@ ifeq ($(origin CC), default)
     CC := .tools/zig/zig cc
   endif
 endif
+
 CFLAGS_STRICT = -std=c17 -O2 -Wall -Wextra -Wpedantic -Iinclude -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz
 CFLAGS_3P = -O2 -w -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetweb -Ithird_party/miniz \
             -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION=1 \
             -DNO_SSL -DNO_CGI -DUSE_STACK_SIZE=102400
-LDFLAGS = -pthread -lm -ldl
 
-BUILD_DIR = build
+ifeq ($(WIN32),1)
+  LDFLAGS = -static-libgcc -lws2_32 -ladvapi32 -lpsapi -lm
+  EXE_EXT = .exe
+  BUILD_DIR ?= build
+else
+  LDFLAGS = -pthread -lm -ldl
+  EXE_EXT =
+  BUILD_DIR ?= build
+endif
 
 DSA_SRCS = \
 	src/tokenizer.c \
@@ -50,9 +62,9 @@ SERVICE_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SERVICE_SRCS))
 TP_OBJS = $(BUILD_DIR)/sqlite3.o $(BUILD_DIR)/cJSON.o $(BUILD_DIR)/civetweb.o $(BUILD_DIR)/miniz.o
 MAIN_OBJ = $(BUILD_DIR)/main.o
 
-TARGET = scholartrace
-TEST_BIN = $(BUILD_DIR)/test_scholartrace
-BENCH_BIN = $(BUILD_DIR)/benchmark_c
+TARGET = scholartrace$(EXE_EXT)
+TEST_BIN = $(BUILD_DIR)/test_scholartrace$(EXE_EXT)
+BENCH_BIN = $(BUILD_DIR)/benchmark_c$(EXE_EXT)
 
 .PHONY: all test bench clean
 
@@ -94,4 +106,4 @@ bench: $(BENCH_BIN)
 	./$(BENCH_BIN)
 
 clean:
-	rm -rf $(BUILD_DIR) $(TARGET)
+	rm -rf $(BUILD_DIR) scholartrace scholartrace.exe
