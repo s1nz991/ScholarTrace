@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { getSourceColor } from './HighlightPalette';
+import { getSemanticColor, getSourceColor } from './HighlightPalette';
 
 const DONUT_COLORS = {
   exact: '#243E35',
@@ -138,6 +138,46 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
     : null;
   const semReview = report?.semantic_review || null;
   const semMatches = report?.semantic_matches || [];
+  const semanticSources = useMemo(() => {
+    if (Array.isArray(semReview?.semantic_sources) && semReview.semantic_sources.length > 0) {
+      return semReview.semantic_sources;
+    }
+    if (!semMatches.length) return [];
+    const denom = Math.max(1, Number(report?.summary?.eligible_query_tokens || 1));
+    const map = new Map();
+    for (const m of semMatches) {
+      const did = m.doc_id || m.paper_title;
+      if (!map.has(did)) {
+        map.set(did, {
+          doc_id: did,
+          title: m.paper_title || did,
+          matched_words: 0,
+          semantic_passage_count: 0,
+          paraphrase_candidate_count: 0,
+          semantic_related_count: 0,
+          max_cosine_similarity: 0,
+        });
+      }
+      const entry = map.get(did);
+      const wc = Number(m.word_count || (m.query_excerpt || '').trim().split(/\s+/).filter(Boolean).length || 0);
+      entry.matched_words += wc;
+      entry.semantic_passage_count += 1;
+      if (m.category === 'paraphrase_candidate') entry.paraphrase_candidate_count += 1;
+      else entry.semantic_related_count += 1;
+      entry.max_cosine_similarity = Math.max(entry.max_cosine_similarity, Number(m.cosine_similarity || 0));
+    }
+    return Array.from(map.values())
+      .map((e) => ({
+        ...e,
+        semantic_share_percent: Number(Math.min(100, (e.matched_words / denom) * 100).toFixed(2)),
+      }))
+      .sort((a, b) => b.matched_words - a.matched_words || b.max_cosine_similarity - a.max_cosine_similarity)
+      .map((e, idx) => ({ ...e, rank: idx + 1, color_index: idx % 6 }));
+  }, [semReview, semMatches, report]);
+  const maxSemanticWords = useMemo(
+    () => Math.max(1, ...semanticSources.map((s) => Number(s.matched_words || 0))),
+    [semanticSources]
+  );
 
   const matchDist = useMemo(() => {
     if (analytics.match_type_distribution) {
@@ -944,6 +984,62 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
               </div>
             </div>
 
+            {semanticSources.length > 0 && (
+              <div style={{ marginBottom: 16 }} data-testid="semantic-source-contributions">
+                <div className="section-header" style={{ marginBottom: 8 }}>
+                  <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
+                    Semantic source contributions (separate from textual similarity)
+                  </h3>
+                </div>
+                <div
+                  className="hbar-list"
+                  role="list"
+                  aria-label="Semantic sources ranked by semantic matched words"
+                >
+                  {semanticSources.map((src) => {
+                    const color = getSemanticColor(src.color_index);
+                    const widthPct = Math.max(
+                      3,
+                      (Number(src.matched_words || 0) / maxSemanticWords) * 100
+                    );
+                    return (
+                      <div key={src.doc_id} className="hbar-item" role="listitem">
+                        <div className="hbar-label-row">
+                          <span className="hbar-title" title={src.title}>
+                            <span
+                              className="source-rank-swatch"
+                              style={{
+                                background: color.bg,
+                                borderColor: color.border,
+                                color: color.text,
+                                marginRight: 6,
+                              }}
+                            >
+                              S{src.rank}
+                            </span>
+                            {src.title}
+                          </span>
+                          <span className="hbar-meta">
+                            <strong>{Number(src.semantic_share_percent || 0).toFixed(2)}%</strong> (
+                            {Number(src.matched_words || 0).toLocaleString()} words ·{' '}
+                            {src.semantic_passage_count}{' '}
+                            {src.semantic_passage_count === 1 ? 'passage' : 'passages'} · max cos{' '}
+                            {Number(src.max_cosine_similarity || 0).toFixed(2)})
+                          </span>
+                        </div>
+                        <div className="hbar-track">
+                          <div
+                            className="hbar-fill"
+                            style={{ width: `${widthPct}%`, backgroundColor: color.dot }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {semMatches.length === 0 ? (
               <p style={{ color: 'var(--text-secondary)', margin: 0, fontSize: '0.86rem' }}>
                 No semantic paraphrase candidates exceeded the review threshold across the compared
@@ -1006,11 +1102,12 @@ export default function ReportAnalytics({ report, onJumpToPassage }) {
                             style={{ fontSize: '0.8rem' }}
                             onClick={() =>
                               onJumpToPassage?.({
+                                semanticId: sm.semantic_id,
                                 charStart: sm.query_char_start,
                               })
                             }
                           >
-                            Locate
+                            Inspect
                           </button>
                         </td>
                       </tr>

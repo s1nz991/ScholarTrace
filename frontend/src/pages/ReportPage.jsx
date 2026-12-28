@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import PassageInspector from '../components/PassageInspector';
 import ReportAnalytics from '../components/ReportAnalytics';
-import { formatSourceTypeLabel, getSourceColor } from '../components/HighlightPalette';
+import { formatSourceTypeLabel, getSemanticColor, getSourceColor } from '../components/HighlightPalette';
 import { getExportReportUrl, uploadReference } from '../services/api';
 
 function formatReportDate(isoString) {
@@ -80,13 +80,72 @@ function normalizeRefCoverage(raw) {
   };
 }
 
+function deriveSemanticSources(report) {
+  const existing = report?.semantic_review?.semantic_sources;
+  if (Array.isArray(existing) && existing.length > 0) {
+    return existing;
+  }
+  const matches = report?.semantic_matches || [];
+  if (!matches.length) return [];
+  const denom = Math.max(1, Number(report?.summary?.eligible_query_tokens || 1));
+  const byDoc = new Map();
+  for (const m of matches) {
+    const did = m.doc_id || m.paper_title;
+    if (!byDoc.has(did)) {
+      byDoc.set(did, {
+        doc_id: did,
+        title: m.paper_title || did,
+        authors: m.authors || [],
+        year: m.year || null,
+        doi: m.doi || null,
+        source_url: m.source_url || null,
+        source_type: m.source_type || 'uploaded_reference',
+        matched_words: 0,
+        semantic_passage_count: 0,
+        paraphrase_candidate_count: 0,
+        semantic_related_count: 0,
+        max_cosine_similarity: 0,
+        _cosSum: 0,
+      });
+    }
+    const entry = byDoc.get(did);
+    const wc = Number(m.word_count || (m.query_excerpt || '').trim().split(/\s+/).filter(Boolean).length || 0);
+    const cos = Number(m.cosine_similarity || 0);
+    entry.matched_words += wc;
+    entry.semantic_passage_count += 1;
+    if (m.category === 'paraphrase_candidate') entry.paraphrase_candidate_count += 1;
+    else entry.semantic_related_count += 1;
+    if (cos > entry.max_cosine_similarity) entry.max_cosine_similarity = cos;
+    entry._cosSum += cos;
+  }
+  const list = Array.from(byDoc.values()).map((e) => ({
+    ...e,
+    semantic_share_percent: Number(Math.min(100, (e.matched_words / denom) * 100).toFixed(2)),
+    avg_cosine_similarity: Number((e._cosSum / Math.max(1, e.semantic_passage_count)).toFixed(4)),
+  }));
+  list.sort(
+    (a, b) =>
+      b.matched_words - a.matched_words ||
+      b.max_cosine_similarity - a.max_cosine_similarity ||
+      String(a.doc_id).localeCompare(String(b.doc_id))
+  );
+  return list.map((item, idx) => ({
+    ...item,
+    rank: idx + 1,
+    color_index: idx % 6,
+  }));
+}
+
 export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
   const [activeTab, setActiveTab] = useState('detailed'); // 'detailed' | 'references' | 'analytics'
   const [matchTypeFilter, setMatchTypeFilter] = useState('all'); // 'all' | 'exact' | 'potential_modified'
   const [citationFilter, setCitationFilter] = useState('all'); // 'all' | 'uncited' | 'cited'
+  const [showSemanticHighlights, setShowSemanticHighlights] = useState(true);
   const [sourceFilter, setSourceFilter] = useState('all'); // 'all' | doc_id
+  const [semanticSourceFilter, setSemanticSourceFilter] = useState('all'); // 'all' | doc_id
   const [selectedPassageIds, setSelectedPassageIds] = useState([]);
   const [activePassageId, setActivePassageId] = useState(null);
+  const [activeSemanticId, setActiveSemanticId] = useState(null);
   const [pendingJump, setPendingJump] = useState(null);
   const [uploadingRefKey, setUploadingRefKey] = useState(null);
   const [uploadedRefs, setUploadedRefs] = useState({});
@@ -95,15 +154,19 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
   const refFileInputRef = useRef(null);
   const activeUploadRefObj = useRef(null);
   const markRefs = useRef({});
+  const semMarkRefs = useRef({});
   const segOffsetRefs = useRef([]);
 
   useEffect(() => {
     setActiveTab('detailed');
     setMatchTypeFilter('all');
     setCitationFilter('all');
+    setShowSemanticHighlights(true);
     setSourceFilter('all');
+    setSemanticSourceFilter('all');
     setSelectedPassageIds([]);
     setActivePassageId(null);
+    setActiveSemanticId(null);
     setPendingJump(null);
     setUploadedRefs({});
     setRefUploadMessage('');
@@ -112,9 +175,15 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
 
   useEffect(() => {
     if (activeTab === 'detailed' && pendingJump) {
-      const { passageId, charStart } = pendingJump;
+      const { passageId, semanticId, charStart } = pendingJump;
       setPendingJump(null);
       setTimeout(() => {
+        if (semanticId && semMarkRefs.current[semanticId]) {
+          if (typeof semMarkRefs.current[semanticId].scrollIntoView === 'function') {
+            semMarkRefs.current[semanticId].scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }
+          return;
+        }
         if (passageId && markRefs.current[passageId]) {
           if (typeof markRefs.current[passageId].scrollIntoView === 'function') {
             markRefs.current[passageId].scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -158,12 +227,60 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
     [filteredPassages]
   );
 
+  const semanticSources = useMemo(() => deriveSemanticSources(report), [report]);
+
+  const semanticRankMap = useMemo(() => {
+    const map = {};
+    for (const s of semanticSources) {
+      map[s.doc_id] = { rank: s.rank, color_index: s.color_index };
+    }
+    return map;
+  }, [semanticSources]);
+
+  const enrichedSemanticMatches = useMemo(() => {
+    return (report?.semantic_matches || []).map((sm, idx) => {
+      const info = semanticRankMap[sm.doc_id] || { rank: 1, color_index: 0 };
+      return {
+        ...sm,
+        semantic_id: sm.semantic_id || `sem_${idx + 1}`,
+        semantic_source_rank: sm.semantic_source_rank ?? info.rank,
+        semantic_color_index: sm.semantic_color_index ?? info.color_index,
+      };
+    });
+  }, [report, semanticRankMap]);
+
+  const semanticById = useMemo(() => {
+    const map = {};
+    for (const sm of enrichedSemanticMatches) {
+      map[sm.semantic_id] = sm;
+    }
+    return map;
+  }, [enrichedSemanticMatches]);
+
+  const visibleSemanticMatches = useMemo(() => {
+    if (!showSemanticHighlights) return [];
+    return enrichedSemanticMatches.filter((sm) => {
+      if (citationFilter !== 'all' && (sm.citation_status || 'uncited') !== citationFilter) {
+        return false;
+      }
+      if (semanticSourceFilter !== 'all' && sm.doc_id !== semanticSourceFilter) {
+        return false;
+      }
+      return (
+        typeof sm.query_char_start === 'number' &&
+        typeof sm.query_char_end === 'number' &&
+        sm.query_char_end > sm.query_char_start
+      );
+    });
+  }, [enrichedSemanticMatches, showSemanticHighlights, citationFilter, semanticSourceFilter]);
+
   const pageBlocks = useMemo(() => {
     if (!report) return [];
     const spans = report.page_spans?.length
       ? report.page_spans
       : [{ page: 1, char_start: 0, char_end: (report.submitted_text || '').length }];
     const segments = report.highlight_segments || [];
+    const fullText = report.submitted_text || '';
 
     return spans.map((ps) => {
       const pageSegs = [];
@@ -171,21 +288,82 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
         const s = Math.max(seg.start, ps.char_start);
         const e = Math.min(seg.end, ps.char_end);
         if (e <= s) continue;
-        const textSlice = report.submitted_text.slice(s, e);
         const matchingIds = (seg.passage_ids || []).filter((id) => visiblePassageIdSet.has(id));
         const primary = matchingIds.length ? passageById[matchingIds[0]] : null;
-        pageSegs.push({
-          key: `${ps.page}-${s}-${e}`,
-          start: s,
-          end: e,
-          text: textSlice,
-          matchingIds,
-          primary,
-        });
+
+        if (primary) {
+          pageSegs.push({
+            key: `${ps.page}-${s}-${e}`,
+            start: s,
+            end: e,
+            text: fullText.slice(s, e),
+            matchingIds,
+            primary,
+            semanticMatch: null,
+          });
+          continue;
+        }
+
+        // Overlay non-overlapping semantic highlights onto plain segments
+        const overlappingSems = visibleSemanticMatches
+          .filter((sm) => sm.query_char_end > s && sm.query_char_start < e)
+          .sort((a, b) => a.query_char_start - b.query_char_start);
+
+        if (!overlappingSems.length) {
+          pageSegs.push({
+            key: `${ps.page}-${s}-${e}`,
+            start: s,
+            end: e,
+            text: fullText.slice(s, e),
+            matchingIds: [],
+            primary: null,
+            semanticMatch: null,
+          });
+          continue;
+        }
+
+        let cursor = s;
+        for (const sm of overlappingSems) {
+          const hs = Math.max(cursor, sm.query_char_start);
+          const he = Math.min(e, sm.query_char_end);
+          if (he <= hs) continue;
+          if (hs > cursor) {
+            pageSegs.push({
+              key: `${ps.page}-${cursor}-${hs}`,
+              start: cursor,
+              end: hs,
+              text: fullText.slice(cursor, hs),
+              matchingIds: [],
+              primary: null,
+              semanticMatch: null,
+            });
+          }
+          pageSegs.push({
+            key: `${ps.page}-sem-${sm.semantic_id}-${hs}-${he}`,
+            start: hs,
+            end: he,
+            text: fullText.slice(hs, he),
+            matchingIds: [],
+            primary: null,
+            semanticMatch: sm,
+          });
+          cursor = he;
+        }
+        if (cursor < e) {
+          pageSegs.push({
+            key: `${ps.page}-${cursor}-${e}`,
+            start: cursor,
+            end: e,
+            text: fullText.slice(cursor, e),
+            matchingIds: [],
+            primary: null,
+            semanticMatch: null,
+          });
+        }
       }
       return { page: ps.page, segments: pageSegs };
     });
-  }, [report, visiblePassageIdSet, passageById]);
+  }, [report, visiblePassageIdSet, passageById, visibleSemanticMatches]);
 
   const inspectedPassages = useMemo(() => {
     if (selectedPassageIds.length > 0) {
@@ -193,6 +371,11 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
     }
     return [];
   }, [selectedPassageIds, passageById]);
+
+  const activeSemanticMatch = useMemo(() => {
+    if (!activeSemanticId) return null;
+    return semanticById[activeSemanticId] || null;
+  }, [activeSemanticId, semanticById]);
 
   const activeFilterIndex = useMemo(() => {
     if (!activePassageId) return -1;
@@ -238,8 +421,10 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
   const refsCov = normalizeRefCoverage(report.references_coverage);
   const refEntries = refsCov?.entries || [];
   const semReview = report.semantic_review || null;
-  const semMatches = report.semantic_matches || [];
-  const hasCitationInfo = (report.passages || []).some((p) => Boolean(p.citation_status));
+  const semMatches = enrichedSemanticMatches;
+  const hasCitationInfo =
+    (report.passages || []).some((p) => Boolean(p.citation_status)) ||
+    semMatches.some((sm) => Boolean(sm.citation_status));
   const citedCount = (report.passages || []).filter((p) => p.citation_status === 'cited').length;
   const uncitedCount = (report.passages || []).length - citedCount;
 
@@ -256,15 +441,31 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
     }
   }
 
+  function scrollToSemantic(semanticId) {
+    const el = semMarkRefs.current[semanticId];
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
   function handleSegmentClick(matchingIds) {
     if (!matchingIds.length) return;
+    setActiveSemanticId(null);
     setSelectedPassageIds(matchingIds);
     setActivePassageId(matchingIds[0]);
+  }
+
+  function handleSemanticHighlightClick(semanticId) {
+    if (!semanticId) return;
+    setSelectedPassageIds([]);
+    setActivePassageId(null);
+    setActiveSemanticId(semanticId);
   }
 
   function handleSourceSelect(docId) {
     const nextFilter = sourceFilter === docId ? 'all' : docId;
     setSourceFilter(nextFilter);
+    setActiveSemanticId(null);
     if (nextFilter === 'all') {
       setSelectedPassageIds([]);
       setActivePassageId(null);
@@ -283,6 +484,27 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
     }
   }
 
+  function handleSemanticSourceSelect(docId) {
+    const nextFilter = semanticSourceFilter === docId ? 'all' : docId;
+    setSemanticSourceFilter(nextFilter);
+    setShowSemanticHighlights(true);
+    setSelectedPassageIds([]);
+    setActivePassageId(null);
+    if (nextFilter === 'all') {
+      setActiveSemanticId(null);
+      return;
+    }
+    const firstSem = semMatches.find(
+      (sm) =>
+        sm.doc_id === docId &&
+        (citationFilter === 'all' || (sm.citation_status || 'uncited') === citationFilter)
+    );
+    if (firstSem) {
+      setActiveSemanticId(firstSem.semantic_id);
+      setTimeout(() => scrollToSemantic(firstSem.semantic_id), 0);
+    }
+  }
+
   function handleStepPassage(delta) {
     if (!filteredPassages.length) return;
     let nextIdx;
@@ -292,6 +514,7 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
       nextIdx = (activeFilterIndex + delta + filteredPassages.length) % filteredPassages.length;
     }
     const target = filteredPassages[nextIdx];
+    setActiveSemanticId(null);
     setSelectedPassageIds([target.passage_id]);
     setActivePassageId(target.passage_id);
     scrollToPassage(target.passage_id);
@@ -300,17 +523,29 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
   function handleClearSelection() {
     setSelectedPassageIds([]);
     setActivePassageId(null);
+    setActiveSemanticId(null);
   }
 
-  function handleJumpFromAnalytics({ passageId, charStart }) {
+  function handleJumpFromAnalytics({ passageId, semanticId, charStart }) {
     setMatchTypeFilter('all');
     setCitationFilter('all');
     setSourceFilter('all');
-    if (passageId) {
+    setSemanticSourceFilter('all');
+    if (semanticId) {
+      setShowSemanticHighlights(true);
+      setSelectedPassageIds([]);
+      setActivePassageId(null);
+      setActiveSemanticId(semanticId);
+    } else if (passageId) {
+      setActiveSemanticId(null);
       setSelectedPassageIds([passageId]);
       setActivePassageId(passageId);
     }
-    setPendingJump({ passageId: passageId || null, charStart: charStart ?? null });
+    setPendingJump({
+      passageId: passageId || null,
+      semanticId: semanticId || null,
+      charStart: charStart ?? null,
+    });
     setActiveTab('detailed');
   }
 
@@ -356,10 +591,27 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
 
   const hasMultiplePages = pageBlocks.length > 1;
   markRefs.current = {};
+  semMarkRefs.current = {};
   segOffsetRefs.current = [];
-  const hasIncompleteCoverage = Boolean(
-    refsCov?.incomplete_coverage || coverage?.provider_search_incomplete
-  );
+  const refsIncomplete = Boolean(refsCov && refsCov.total > 0 && refsCov.incomplete_coverage);
+  const onlineIncomplete = Boolean(coverage?.provider_search_incomplete);
+  const hasAnyWarning = refsIncomplete || onlineIncomplete;
+  const coverageHeading = refsIncomplete && onlineIncomplete
+    ? 'Incomplete reference coverage — some cited references could not be retrieved; broader online search was also partial'
+    : refsIncomplete
+    ? 'Incomplete reference coverage — some cited references could not be retrieved'
+    : onlineIncomplete && refsCov && refsCov.total > 0
+    ? 'All cited references retrieved — broader online search reached its time limit'
+    : onlineIncomplete
+    ? 'Broader online search was partial (time or provider limit reached)'
+    : 'Source discovery & retrieval coverage';
+  const coverageBodyNote = refsIncomplete
+    ? refsCov?.coverage_note ||
+      'Some cited references could not be retrieved (e.g., paywalled). Similarity scores reflect only retrieved full-text sources.'
+    : onlineIncomplete && refsCov && refsCov.total > 0
+    ? `All ${refsCov.accessible} of ${refsCov.total} cited references were retrieved and compared. Broader uncited online search stopped early due to the configured time budget; results reflect all compared local and retrieved full-text sources.`
+    : coverage?.transparency_note ||
+      'Similarity scores reflect only papers whose full text was legally retrieved and compared. Metadata or abstracts are never counted as full text.';
 
   return (
     <div>
@@ -441,16 +693,12 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
       {/* Coverage & Transparency Banner */}
       {(isUnifiedOrOnline || refsCov) && (coverage || refsCov) && (
         <section
-          className={`coverage-panel ${hasIncompleteCoverage ? 'incomplete' : ''}`}
+          className={`coverage-panel ${refsIncomplete ? 'incomplete' : onlineIncomplete ? 'partial-online' : ''}`}
           aria-label="Source discovery and retrieval coverage"
           data-testid="coverage-panel"
         >
           <div className="coverage-header">
-            <strong>
-              {hasIncompleteCoverage
-                ? 'Incomplete source coverage — some referenced papers could not be retrieved'
-                : 'Source discovery & retrieval coverage'}
-            </strong>
+            <strong data-testid="coverage-heading">{coverageHeading}</strong>
             {coverage?.providers_searched?.length > 0 && (
               <span>Providers searched: {coverage.providers_searched.join(', ')}</span>
             )}
@@ -486,29 +734,26 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
               </>
             )}
           </div>
-          {coverage?.provider_search_incomplete && (coverage.provider_warnings || []).length > 0 && (
+          {onlineIncomplete && (coverage?.provider_warnings || []).length > 0 && (
             <div className="coverage-warning">
-              Partial provider warning: {coverage.provider_warnings.join(' · ')}
+              Broader online search note: {coverage.provider_warnings.join(' · ')}
             </div>
           )}
           <p className="coverage-note">
-            {refsCov?.coverage_note ||
-              coverage?.transparency_note ||
-              'Similarity scores reflect only papers whose full text was legally retrieved and compared. Metadata or abstracts are never counted as full text.'}
-            {refsCov &&
-              (refsCov.paywalled > 0 || refsCov.failed > 0 || refsCov.unresolved > 0) && (
-                <>
-                  {' '}
-                  <button
-                    type="button"
-                    className="link-btn"
-                    style={{ fontSize: '0.79rem' }}
-                    onClick={() => setActiveTab('references')}
-                  >
-                    Review unavailable references &amp; upload PDFs
-                  </button>
-                </>
-              )}
+            {coverageBodyNote}
+            {refsIncomplete && (
+              <>
+                {' '}
+                <button
+                  type="button"
+                  className="link-btn"
+                  style={{ fontSize: '0.79rem' }}
+                  onClick={() => setActiveTab('references')}
+                >
+                  Review unavailable references &amp; upload PDFs
+                </button>
+              </>
+            )}
           </p>
         </section>
       )}
@@ -719,6 +964,19 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                   </div>
                 )}
 
+                {semMatches.length > 0 && (
+                  <button
+                    type="button"
+                    className={`filter-btn semantic-toggle-btn ${showSemanticHighlights ? 'active' : ''}`}
+                    aria-pressed={showSemanticHighlights}
+                    onClick={() => setShowSemanticHighlights((v) => !v)}
+                    data-testid="toggle-semantic-highlights"
+                  >
+                    <span className="semantic-swatch-dot" />
+                    Semantic ({semMatches.length})
+                  </button>
+                )}
+
                 {activeSourceObj && (
                   <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
                     Source [{activeSourceObj.rank}] ·{' '}
@@ -727,6 +985,21 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                       className="link-btn"
                       style={{ fontSize: '0.82rem' }}
                       onClick={() => setSourceFilter('all')}
+                    >
+                      Clear filter
+                    </button>
+                  </span>
+                )}
+
+                {semanticSourceFilter !== 'all' && (
+                  <span style={{ fontSize: '0.82rem', color: 'var(--text-secondary)' }}>
+                    Semantic source [S
+                    {semanticSources.find((s) => s.doc_id === semanticSourceFilter)?.rank || 1}] ·{' '}
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ fontSize: '0.82rem' }}
+                      onClick={() => setSemanticSourceFilter('all')}
                     >
                       Clear filter
                     </button>
@@ -772,6 +1045,52 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                 <div key={pb.page}>
                   {hasMultiplePages && <div className="page-divider">Page {pb.page}</div>}
                   {pb.segments.map((seg) => {
+                    if (seg.semanticMatch) {
+                      const sm = seg.semanticMatch;
+                      const semColor = getSemanticColor(sm.semantic_color_index);
+                      const isSelected = activeSemanticId === sm.semantic_id;
+                      const isPara = sm.category === 'paraphrase_candidate';
+                      return (
+                        <mark
+                          key={seg.key}
+                          ref={(el) => {
+                            if (el && !semMarkRefs.current[sm.semantic_id]) {
+                              semMarkRefs.current[sm.semantic_id] = el;
+                            }
+                          }}
+                          role="button"
+                          tabIndex={0}
+                          data-testid={`semantic-highlight-${sm.semantic_id}`}
+                          className={`highlight-mark semantic ${isSelected ? 'selected' : ''}`}
+                          style={{
+                            backgroundColor: semColor.bg,
+                            borderBottomColor: semColor.dot,
+                          }}
+                          title={`${sm.paper_title} (${
+                            isPara ? 'Paraphrase candidate' : 'Semantically related'
+                          }, Cosine ${Number(sm.cosine_similarity || 0).toFixed(2)}) — Click to inspect side-by-side`}
+                          onClick={() => handleSemanticHighlightClick(sm.semantic_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              handleSemanticHighlightClick(sm.semantic_id);
+                            }
+                          }}
+                        >
+                          {seg.text}
+                          <sup
+                            className="source-ref-num semantic"
+                            style={{
+                              backgroundColor: semColor.bg,
+                              border: `1px solid ${semColor.border}`,
+                              color: semColor.text,
+                            }}
+                          >
+                            S{sm.semantic_source_rank || 1}
+                          </sup>
+                        </mark>
+                      );
+                    }
                     if (!seg.primary) {
                       return (
                         <span
@@ -919,6 +1238,19 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                                 : 'Uncited'}
                             </span>
                           )}
+                          <button
+                            type="button"
+                            className="link-btn"
+                            style={{ fontSize: '0.78rem' }}
+                            onClick={() => {
+                              setShowSemanticHighlights(true);
+                              setSemanticSourceFilter('all');
+                              handleSemanticHighlightClick(sm.semantic_id);
+                              setTimeout(() => scrollToSemantic(sm.semantic_id), 20);
+                            }}
+                          >
+                            Highlight in text
+                          </button>
                         </div>
                       </div>
 
@@ -996,10 +1328,11 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
               </dl>
             </div>
 
-            {/* Passage Comparison Inspector */}
+            {/* Passage Comparison Inspector (Lexical & Semantic) */}
             <PassageInspector
               matchingPassages={inspectedPassages}
               activePassageId={activePassageId}
+              activeSemanticMatch={activeSemanticMatch}
               onSelectPassage={setActivePassageId}
               onClearSelection={handleClearSelection}
             />
@@ -1102,6 +1435,98 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                 </div>
               )}
             </div>
+
+            {/* Separate Semantic Sources Panel (distinct from lexical textual similarity) */}
+            {semanticSources.length > 0 && (
+              <div className="sources-panel" data-testid="semantic-sources-sidebar">
+                <div className="sources-panel-header">
+                  <h2 className="section-heading" style={{ fontSize: '0.9rem' }}>
+                    Semantic review sources ({semanticSources.length})
+                  </h2>
+                  {semanticSourceFilter !== 'all' && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{ fontSize: '0.78rem' }}
+                      onClick={() => setSemanticSourceFilter('all')}
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+                <div>
+                  {semanticSources.map((src) => {
+                    const color = getSemanticColor(src.color_index);
+                    const isActive = semanticSourceFilter === src.doc_id;
+                    return (
+                      <div
+                        key={src.doc_id}
+                        className={`source-item ${isActive ? 'active' : ''}`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => handleSemanticSourceSelect(src.doc_id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            handleSemanticSourceSelect(src.doc_id);
+                          }
+                        }}
+                      >
+                        <div className="source-item-top">
+                          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', minWidth: 0 }}>
+                            <span
+                              className="source-rank-swatch"
+                              style={{
+                                background: color.bg,
+                                borderColor: color.border,
+                                color: color.text,
+                              }}
+                            >
+                              S{src.rank}
+                            </span>
+                            <div style={{ minWidth: 0 }}>
+                              <div className="source-item-title">{src.title}</div>
+                              <div className="source-item-meta">
+                                {(src.authors || []).slice(0, 2).join(', ')}
+                                {(src.authors || []).length > 2 ? ' et al.' : ''}
+                                {src.year ? ` (${src.year})` : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="source-item-pct">
+                              {Number(src.semantic_share_percent || 0).toFixed(1)}%
+                            </div>
+                            <div className="source-item-words">
+                              cos {Number(src.max_cosine_similarity || 0).toFixed(2)}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="source-item-footer">
+                          <span>
+                            {src.semantic_passage_count}{' '}
+                            {src.semantic_passage_count === 1 ? 'passage' : 'passages'} ·{' '}
+                            {src.matched_words} words (semantic)
+                          </span>
+                          {src.source_url && (
+                            <a
+                              href={src.source_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              Source
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Academic Integrity Disclaimer */}
             <div className="report-disclaimer">

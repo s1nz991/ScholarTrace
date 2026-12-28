@@ -711,6 +711,38 @@ select:focus-visible,
   border-bottom: 1.5px dashed #8A6D3B;
 }
 
+.highlight-mark.semantic {
+  border-bottom: 1.5px dotted #5B4FA3;
+}
+
+.semantic-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+
+.semantic-toggle-btn.active {
+  background: #EAE8F7;
+  border-color: #8E84C8;
+  color: #342B66;
+  font-weight: 600;
+}
+
+.semantic-swatch-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: #5B4FA3;
+  display: inline-block;
+}
+
+.inspector-panel.semantic-inspector {
+  border-top: 2px solid #5B4FA3;
+}
+
 .source-ref-num {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
   font-size: 0.68rem;
@@ -1348,6 +1380,11 @@ select:focus-visible,
 .coverage-panel.incomplete {
   border-left-color: #B68A45;
   background: #FCFBF8;
+}
+
+.coverage-panel.partial-online {
+  border-left-color: #4A6D94;
+  background: #F8FAFC;
 }
 
 .coverage-header {

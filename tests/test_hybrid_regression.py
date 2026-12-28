@@ -317,6 +317,41 @@ def main() -> int:
         if ok8: tn += 1
         else: fp_cnt += 1
 
+        # ------------------------------------------------------------------
+        # Case 9: Heavy synonym paraphrase (Zhang & Zhang drift pattern) + same-domain negative control
+        # ------------------------------------------------------------------
+        zhang_src = (
+            "Abstract—This paper addresses an important issue, known as sensor drift that behaves a nonlinear "
+            "dynamic property in electronic nose (E-nose), from the viewpoint of machine learning. "
+            "Traditional methods for drift compensation are laborious and costly due to the frequent acquisition "
+            "and labeling process for gases samples recalibration."
+        )
+        add_paper(db_path, tmpdir, "paper_zhang.txt", "Domain Adaptation Extreme Learning Machines for Drift Compensation in E-Nose Systems", "L. Zhang; D. Zhang", 2015, zhang_src)
+
+        q9_text = (
+            "Conventional approaches to correcting gas sensor drift demand substantial time and resources "
+            "because new gas measurements must frequently be collected, annotated and used to recalibrate the instruments. [1]\n\n"
+            "Our proposed experiment records gas sensor measurements at predetermined intervals and evaluates "
+            "model performance under independently controlled laboratory conditions.\n\n"
+            "References\n"
+            "[1] L. Zhang and D. Zhang, \"Domain Adaptation Extreme Learning Machines for Drift Compensation in E-Nose Systems,\" 2015.\n"
+        )
+        rep9 = run_unified_offline(db_path, tmpdir, "q9_zhang_paraphrase.txt", q9_text, "Case 9 Heavy Paraphrase + Same-Domain Negative")
+        sem9 = rep9.get("semantic_matches") or []
+        sem_srcs9 = (rep9.get("semantic_review") or {}).get("semantic_sources") or []
+        zhang_caught = any("Domain Adaptation Extreme Learning Machines" in m.get("paper_title", "") for m in sem9)
+        neg_clean = not any("predetermined intervals" in m.get("query_excerpt", "") for m in sem9)
+        ok9 = zhang_caught and neg_clean and len(sem_srcs9) == 1 and rep9["summary"]["overall_similarity_percent"] == 0.0
+        check(
+            "Case 9 (Heavy synonym paraphrase + same-domain negative control)",
+            ok9,
+            f"lexical={rep9['summary']['overall_similarity_percent']}%, sem_matches={len(sem9)}, sem_sources={len(sem_srcs9)}, zhang_caught={zhang_caught}, same_domain_neg_rejected={neg_clean}",
+        )
+        if zhang_caught: tp += 1
+        else: fn += 1
+        if neg_clean: tn += 1
+        else: fp_cnt += 1
+
         precision = tp / (tp + fp_cnt) if (tp + fp_cnt) else 0.0
         recall = tp / (tp + fn) if (tp + fn) else 0.0
         f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
@@ -324,7 +359,7 @@ def main() -> int:
         print("------------------------------------------------")
         print(f"Ground-Truth Confusion Matrix: TP={tp}, FP={fp_cnt}, FN={fn}, TN={tn}")
         print(f"Precision: {precision:.4f} | Recall: {recall:.4f} | F1: {f1:.4f}")
-        print(f"Controlled Suite Result: {8 - len(failures)}/8 scenarios passed.")
+        print(f"Controlled Suite Result: {9 - len(failures)}/9 scenarios passed.")
 
         if failures:
             print("FAILURES:", file=sys.stderr)

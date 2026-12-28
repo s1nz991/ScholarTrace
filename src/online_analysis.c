@@ -1134,6 +1134,8 @@ static cJSON *execute_online_pipeline(
         return NULL;
     }
 
+    char **cited_docs = NULL;
+    size_t cited_cnt = 0, cited_cap = 0;
     char **priority_docs = NULL;
     size_t priority_cnt = 0, priority_cap = 0;
 
@@ -1145,12 +1147,17 @@ static cJSON *execute_online_pipeline(
         refs_cov_json = resolve_and_retrieve_references(
             repo, &qdoc, enable_online, max_ref_dl, ref_deadline, cancel_flag,
             &cov, progress_cb, progress_ctx,
-            &priority_docs, &priority_cnt, &priority_cap
+            &cited_docs, &cited_cnt, &cited_cap
         );
+        for (size_t i = 0; i < cited_cnt; i++) {
+            add_priority_doc(&priority_docs, &priority_cnt, &priority_cap, cited_docs[i]);
+        }
     }
 
     if (cancel_flag && *cancel_flag) {
         cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < cited_cnt; i++) free(cited_docs[i]);
+        free(cited_docs);
         for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
         free(priority_docs);
         st_tokenized_doc_free(&qdoc);
@@ -1179,6 +1186,8 @@ static cJSON *execute_online_pipeline(
                 for (size_t i = 0; i < all_cnt; i++) st_discovered_paper_free(&all_cands[i]);
                 free(all_cands);
                 cJSON_Delete(refs_cov_json);
+                for (size_t i = 0; i < cited_cnt; i++) free(cited_docs[i]);
+                free(cited_docs);
                 for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
                 free(priority_docs);
                 st_free_search_queries(queries, query_cnt);
@@ -1311,6 +1320,8 @@ static cJSON *execute_online_pipeline(
 
     if (cancel_flag && *cancel_flag) {
         cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < cited_cnt; i++) free(cited_docs[i]);
+        free(cited_docs);
         for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
         free(priority_docs);
         st_free_search_queries(queries, query_cnt);
@@ -1341,6 +1352,8 @@ static cJSON *execute_online_pipeline(
 
     if (arc != 0) {
         cJSON_Delete(refs_cov_json);
+        for (size_t i = 0; i < cited_cnt; i++) free(cited_docs[i]);
+        free(cited_docs);
         for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
         free(priority_docs);
         st_free_search_queries(queries, query_cnt);
@@ -1354,8 +1367,9 @@ static cJSON *execute_online_pipeline(
     if (is_unified && !(cancel_flag && *cancel_flag)) {
         st_run_hybrid_nlp_enrichment(
             repo, &qdoc, &analysis,
+            (const char *const *)cited_docs, cited_cnt,
             (const char *const *)priority_docs, priority_cnt,
-            enable_semantic, 60, cancel_flag, &hyb
+            enable_semantic, 90, cancel_flag, &hyb
         );
     }
 
@@ -1379,6 +1393,8 @@ static cJSON *execute_online_pipeline(
     cJSON_Delete(refs_cov_json);
     st_hybrid_enrichment_free(&hyb);
     st_similarity_result_free(&analysis);
+    for (size_t i = 0; i < cited_cnt; i++) free(cited_docs[i]);
+    free(cited_docs);
     for (size_t i = 0; i < priority_cnt; i++) free(priority_docs[i]);
     free(priority_docs);
     st_free_search_queries(queries, query_cnt);

@@ -351,13 +351,23 @@ describe('ScholarTrace V2 Features', () => {
     expect(screen.getByTestId('semantic-review-section')).toBeInTheDocument();
     expect(screen.getByTestId('semantic-similarity-value')).toHaveTextContent('12.0%');
 
+    // Clicking a semantic highlight in the main document opens side-by-side semantic comparison
+    const semMark = screen.getByTestId('semantic-highlight-sem_1');
+    expect(semMark).toBeInTheDocument();
+    fireEvent.click(semMark);
+    expect(screen.getByTestId('semantic-passage-inspector')).toBeInTheDocument();
+    expect(screen.getByTestId('source-passage-excerpt')).toHaveTextContent(
+      'Transformer architecture commentary from page 2.'
+    );
+    expect(screen.getByTestId('semantic-sources-sidebar')).toBeInTheDocument();
+
     // Switch to References tab and verify paywalled Upload PDF button
     fireEvent.click(screen.getByRole('tab', { name: /References \(1\/2\)/i }));
     expect(screen.getByTestId('references-coverage-panel')).toBeInTheDocument();
     expect(screen.getByText('Paywalled / Metadata Only')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Upload PDF' })).toBeInTheDocument();
 
-    // Switch to Analytics tab and verify all 6 charts
+    // Switch to Analytics tab and verify all 6 charts + separate semantic source contributions
     fireEvent.click(screen.getByRole('tab', { name: 'Analytics' }));
     expect(screen.getByTestId('report-analytics-view')).toBeInTheDocument();
     expect(screen.getByTestId('dist-exact-pct')).toHaveTextContent('35.00%');
@@ -368,6 +378,7 @@ describe('ScholarTrace V2 Features', () => {
     expect(screen.getByTestId('reference-coverage-chart')).toBeInTheDocument();
     expect(screen.getByTestId('page-heatmap-grid')).toBeInTheDocument();
     expect(screen.getByTestId('analytics-semantic-review')).toBeInTheDocument();
+    expect(screen.getByTestId('semantic-source-contributions')).toBeInTheDocument();
 
     // Overlap accounting notice visible
     expect(screen.getByTestId('source-overlap-notice')).toHaveTextContent('NOT additive');
@@ -379,6 +390,35 @@ describe('ScholarTrace V2 Features', () => {
     expect(screen.getByTestId('highlighted-document')).toBeInTheDocument();
     expect(screen.getByTestId('passage-inspector')).toBeInTheDocument();
     expect(screen.getByTestId('passage-citation-badge')).toHaveTextContent('Uncited');
+  });
+
+  it('distinguishes complete cited references from timed-out broader online search in coverage banner', () => {
+    const allRefsRetrievedReport = {
+      ...V2_REPORT,
+      coverage: {
+        ...V2_REPORT.coverage,
+        provider_search_incomplete: true,
+        provider_warnings: ['Retrieval time budget reached; proceeding to comparison.'],
+      },
+      references_coverage: {
+        total_references: 3,
+        indexed_local_count: 3,
+        retrieved_full_text_count: 0,
+        accessible_total_count: 3,
+        metadata_only_paywalled_count: 0,
+        retrieval_failed_count: 0,
+        unresolved_count: 0,
+        coverage_percent: 100.0,
+        incomplete_coverage: false,
+        references: [],
+      },
+    };
+    render(<ReportPage report={allRefsRetrievedReport} />);
+    expect(screen.getByTestId('coverage-heading')).toHaveTextContent(
+      'All cited references retrieved — broader online search reached its time limit'
+    );
+    expect(screen.queryByText(/some cited references could not be retrieved/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Review unavailable references/i)).not.toBeInTheDocument();
   });
 
   it('handles HistoryPage empty history and single-report edge cases gracefully', () => {

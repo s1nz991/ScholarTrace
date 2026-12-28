@@ -292,6 +292,8 @@ int st_run_hybrid_nlp_enrichment(
     StRepository *repo,
     const StTokenizedDoc *query_doc,
     StSimilarityResult *analysis,
+    const char *const *cited_doc_ids,
+    size_t cited_doc_count,
     const char *const *priority_doc_ids,
     size_t priority_doc_count,
     bool enable_semantic,
@@ -317,6 +319,7 @@ int st_run_hybrid_nlp_enrichment(
     cJSON_AddStringToObject(inp, "db_path", st_repo_get_db_path(repo));
     cJSON_AddBoolToObject(inp, "enable_semantic", enable_semantic);
     cJSON_AddNumberToObject(inp, "max_candidates", 40);
+    cJSON_AddNumberToObject(inp, "eligible_query_tokens", (double)query_doc->eligible_token_count);
 
     cJSON *ps_arr = cJSON_AddArrayToObject(inp, "page_spans");
     for (size_t i = 0; i < query_doc->page_count; i++) {
@@ -343,7 +346,19 @@ int st_run_hybrid_nlp_enrichment(
         cJSON_AddItemToArray(ex_ranges, pair);
     }
 
+    cJSON *c_ids = cJSON_AddArrayToObject(inp, "cited_doc_ids");
+    for (size_t i = 0; i < cited_doc_count; i++) {
+        if (cited_doc_ids[i] && cited_doc_ids[i][0]) {
+            cJSON_AddItemToArray(c_ids, cJSON_CreateString(cited_doc_ids[i]));
+        }
+    }
+
     cJSON *p_ids = cJSON_AddArrayToObject(inp, "priority_doc_ids");
+    for (size_t i = 0; i < cited_doc_count; i++) {
+        if (cited_doc_ids[i] && cited_doc_ids[i][0]) {
+            cJSON_AddItemToArray(p_ids, cJSON_CreateString(cited_doc_ids[i]));
+        }
+    }
     for (size_t i = 0; i < priority_doc_count; i++) {
         if (priority_doc_ids[i] && priority_doc_ids[i][0]) {
             cJSON_AddItemToArray(p_ids, cJSON_CreateString(priority_doc_ids[i]));

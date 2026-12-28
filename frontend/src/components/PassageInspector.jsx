@@ -1,5 +1,5 @@
 import React from 'react';
-import { formatSourceTypeLabel, getSourceColor } from './HighlightPalette';
+import { formatSourceTypeLabel, getSemanticColor, getSourceColor } from './HighlightPalette';
 
 function formatPageRange(start, end) {
   if (!start) return 'p. 1';
@@ -10,9 +10,131 @@ function formatPageRange(start, end) {
 export default function PassageInspector({
   matchingPassages = [],
   activePassageId,
+  activeSemanticMatch = null,
   onSelectPassage,
   onClearSelection,
 }) {
+  if (activeSemanticMatch) {
+    const color = getSemanticColor(activeSemanticMatch.semantic_color_index ?? 0);
+    const isParaphrase = activeSemanticMatch.category === 'paraphrase_candidate';
+    const isCited = activeSemanticMatch.citation_status === 'cited';
+    const rankLabel = `S${activeSemanticMatch.semantic_source_rank || 1}`;
+
+    return (
+      <div className="inspector-panel semantic-inspector" data-testid="semantic-passage-inspector">
+        <div className="inspector-header">
+          <h3 className="section-heading" style={{ fontSize: '0.9rem' }}>
+            Semantic passage comparison
+          </h3>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+            <span className={`status-badge ${isParaphrase ? 'busy' : 'available'}`}>
+              {isParaphrase ? 'Paraphrase candidate' : 'Semantically related'} · Cosine{' '}
+              {Number(activeSemanticMatch.cosine_similarity || 0).toFixed(2)}
+            </span>
+            {activeSemanticMatch.citation_status && (
+              <span
+                className={`citation-badge ${isCited ? 'cited' : 'uncited'}`}
+                data-testid="passage-citation-badge"
+              >
+                {isCited
+                  ? `Cited${activeSemanticMatch.citation_marker ? ` (${activeSemanticMatch.citation_marker})` : ''}`
+                  : 'Uncited'}
+              </span>
+            )}
+            {onClearSelection && (
+              <button
+                type="button"
+                className="link-btn"
+                style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}
+                onClick={onClearSelection}
+              >
+                Close
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="inspector-source-meta" style={{ borderLeftColor: color.dot }}>
+          <div style={{ fontWeight: 600, fontSize: '0.88rem', lineHeight: 1.35 }}>
+            [{rankLabel}] {activeSemanticMatch.paper_title}
+          </div>
+          <div style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginTop: 2 }}>
+            {(activeSemanticMatch.authors || []).join(', ') || 'Unknown author'}
+            {activeSemanticMatch.year ? ` (${activeSemanticMatch.year})` : ''}
+          </div>
+          <div
+            style={{
+              marginTop: 5,
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '4px 10px',
+              fontSize: '0.78rem',
+              color: 'var(--text-secondary)',
+            }}
+          >
+            <span>{formatSourceTypeLabel(activeSemanticMatch.source_type)}</span>
+            {activeSemanticMatch.granularity && (
+              <span>
+                {activeSemanticMatch.granularity === 'paragraph'
+                  ? 'Paragraph-level match'
+                  : 'Sentence-level match'}
+              </span>
+            )}
+            {activeSemanticMatch.word_count ? (
+              <span>{activeSemanticMatch.word_count} words</span>
+            ) : null}
+            {activeSemanticMatch.doi && <span className="mono">DOI: {activeSemanticMatch.doi}</span>}
+            {activeSemanticMatch.source_url && (
+              <a href={activeSemanticMatch.source_url} target="_blank" rel="noopener noreferrer">
+                View source
+              </a>
+            )}
+          </div>
+        </div>
+
+        <div className="excerpt-compare-grid">
+          <div>
+            <div className="excerpt-label">
+              <span>Submitted passage</span>
+              <span>
+                {formatPageRange(
+                  activeSemanticMatch.query_page_start,
+                  activeSemanticMatch.query_page_end
+                )}
+              </span>
+            </div>
+            <div
+              className="excerpt-box"
+              style={{ background: color.bg, borderColor: color.border }}
+              data-testid="submitted-passage-excerpt"
+            >
+              {activeSemanticMatch.query_excerpt}
+            </div>
+          </div>
+          <div>
+            <div className="excerpt-label">
+              <span>Reference passage</span>
+              <span>
+                {formatPageRange(
+                  activeSemanticMatch.source_page_start,
+                  activeSemanticMatch.source_page_end
+                )}
+              </span>
+            </div>
+            <div className="excerpt-box" data-testid="source-passage-excerpt">
+              {activeSemanticMatch.source_excerpt}
+            </div>
+          </div>
+        </div>
+
+        <p style={{ margin: '10px 0 0', fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
+          Semantic review match — reported separately from lexical textual similarity for human
+          academic inspection.
+        </p>
+      </div>
+    );
+  }
+
   if (!matchingPassages.length) {
     return (
       <div className="inspector-panel" data-testid="passage-inspector-empty">
@@ -22,8 +144,8 @@ export default function PassageInspector({
           </h3>
         </div>
         <p style={{ color: 'var(--text-secondary)', fontSize: '0.84rem', margin: 0 }}>
-          Select a highlighted passage in the document or choose a source below to compare the
-          submitted text side-by-side with the matching reference excerpt.
+          Select any highlighted lexical or semantic passage in the document or choose a source
+          below to compare the submitted text side-by-side with the matching reference excerpt.
         </p>
       </div>
     );

@@ -26,6 +26,8 @@ int st_run_hybrid_nlp_enrichment(
     StRepository *repo,
     const StTokenizedDoc *query_doc,
     StSimilarityResult *analysis,
+    const char *const *cited_doc_ids,
+    size_t cited_doc_count,
     const char *const *priority_doc_ids,
     size_t priority_doc_count,
     bool enable_semantic,
