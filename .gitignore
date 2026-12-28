@@ -24,7 +24,7 @@ npm-debug.log*
 
 # Generated databases, migration backups, uploaded submissions, and downloaded PDFs
 *.db
-*.db.pre_migration_*.bak
+*.bak
 *.sqlite
 *.sqlite3
 *.db-journal
@@ -50,3 +50,8 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Windows build artifacts and application profile
+build-windows/
+/scholartrace.exe
+/.windows-runtime/

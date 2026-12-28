@@ -243,7 +243,7 @@ static int parse_pdf_bytes(
 
     char pdftotext_bin[512];
     resolve_win_pdftotext(pdftotext_bin, sizeof(pdftotext_bin));
-    const char *p_argv[] = { pdftotext_bin, "-enc", "UTF-8", tmp_path, out_path, NULL };
+    const char *p_argv[] = { pdftotext_bin, "-enc", "UTF-8", "-eol", "unix", tmp_path, out_path, NULL };
     bool timed_out = false, cancelled = false;
     int prc = st_win32_run_process(p_argv, NULL, err_path, 45, NULL, &code, &timed_out, &cancelled);
 
@@ -336,6 +336,7 @@ static int parse_pdf_bytes(
         char *const argv[] = {
             "pdftotext",
             "-enc", "UTF-8",
+            "-eol", "unix",
             tmp_path,
             "-",
             NULL

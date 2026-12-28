@@ -24,7 +24,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential poppler-utils curl python3 python3-venv
 
-      - name: Build C17 backend & run 27 C17 tests
+      - name: Build C17 backend & run 28 C17 tests
         run: |
           make clean
           make all
@@ -35,6 +35,9 @@ jobs:
           python3 -m venv .semantic-venv
           .semantic-venv/bin/pip install --upgrade pip
           .semantic-venv/bin/pip install fastembed numpy pypdf
+
+      - name: Run platform smoke test (Ubuntu)
+        run: bash scripts/smoke-platform.sh
 
       - name: Run controlled hybrid regression suite (9/9)
         run: .semantic-venv/bin/python tests/test_hybrid_regression.py
@@ -75,12 +78,13 @@ jobs:
             mingw-w64-ucrt-x86_64-poppler
             make
 
-      - name: Build native scholartrace.exe & run 27 C17 tests on Windows
+      - name: Build native scholartrace.exe & run C17 tests + smoke test on Windows
         shell: msys2 {0}
         run: |
           make clean
           make WIN32=1 all
           make WIN32=1 test
+          bash scripts/smoke-platform.sh
 
       - name: Set up Python 3.11 & install FastEmbed + pypdf into .semantic-venv
         uses: actions/setup-python@v5

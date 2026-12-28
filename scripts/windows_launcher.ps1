@@ -9,7 +9,15 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AppDir = Split-Path -Parent $ScriptDir
 Set-Location $AppDir
 
-$Mode = if ($LauncherArgs -and $LauncherArgs.Count -gt 0) { $LauncherArgs[0] } else { "" }
+$Mode = ""
+$ExplicitDbPath = ""
+if ($LauncherArgs -and $LauncherArgs.Count -gt 0) {
+    if ($LauncherArgs[0].StartsWith("-")) {
+        $Mode = $LauncherArgs[0]
+    } else {
+        $ExplicitDbPath = $LauncherArgs[0]
+    }
+}
 
 $HostAddr = "127.0.0.1"
 $Port = if ($env:SCHOLARTRACE_PORT -and ($env:SCHOLARTRACE_PORT -match '^\d+$')) { [int]$env:SCHOLARTRACE_PORT } else { 8080 }
@@ -17,6 +25,7 @@ $StartupTimeoutSec = if ($env:SCHOLARTRACE_STARTUP_TIMEOUT_SEC -and ($env:SCHOLA
 
 $BackendBin = Join-Path $AppDir "scholartrace.exe"
 $DbPath = Join-Path $AppDir "data\scholartrace.db"
+$PapersDir = Join-Path $AppDir "data\papers"
 $WebDir = Join-Path $AppDir "web"
 $WebIndex = Join-Path $WebDir "index.html"
 
@@ -192,9 +201,30 @@ if (-not (Test-Path -LiteralPath $WebIndex)) {
     exit 1
 }
 
+# Optional explicit database path argument or SCHOLARTRACE_DB env var
+if (-not [string]::IsNullOrWhiteSpace($ExplicitDbPath)) {
+    if (-not (Test-Path -LiteralPath $ExplicitDbPath)) {
+        Write-Log "ERROR: Specified database file not found: $ExplicitDbPath"
+        exit 1
+    }
+    $DbPath = (Resolve-Path -LiteralPath $ExplicitDbPath).Path
+    $PapersDir = Join-Path (Split-Path -Parent $DbPath) "papers"
+} elseif (-not [string]::IsNullOrWhiteSpace($env:SCHOLARTRACE_DB)) {
+    if (-not (Test-Path -LiteralPath $env:SCHOLARTRACE_DB)) {
+        Write-Log "ERROR: SCHOLARTRACE_DB file not found: $($env:SCHOLARTRACE_DB)"
+        exit 1
+    }
+    $DbPath = (Resolve-Path -LiteralPath $env:SCHOLARTRACE_DB).Path
+    $PapersDir = Join-Path (Split-Path -Parent $DbPath) "papers"
+}
+if (-not [string]::IsNullOrWhiteSpace($env:SCHOLARTRACE_PAPERS_DIR)) {
+    $PapersDir = $env:SCHOLARTRACE_PAPERS_DIR
+}
+Write-Log "Using database: $DbPath"
+
 # Ensure data directory exists (never overwrites existing DB!)
-New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "data") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "data\papers") | Out-Null
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $DbPath) | Out-Null
+New-Item -ItemType Directory -Force -Path $PapersDir | Out-Null
 
 $SpawnedHere = $false
 $BackendProc = $null
@@ -229,7 +259,7 @@ if (Test-ScholarTraceHealth $Port) {
     if (-not (Test-ScholarTraceHealth $Port)) {
         Write-Log "Starting ScholarTrace C17 backend on http://${HostAddr}:${Port} ..."
         $BackendProc = Start-Process -FilePath $BackendBin `
-            -ArgumentList @("serve", "--port", "$Port", "--db", $DbPath, "--web", $WebDir) `
+            -ArgumentList @("serve", "--port", "$Port", "--db", $DbPath, "--papers-dir", $PapersDir, "--web", $WebDir) `
             -WorkingDirectory $AppDir `
             -WindowStyle Hidden `
             -RedirectStandardOutput $BackendLog `
@@ -270,6 +300,15 @@ if (Test-ScholarTraceHealth $Port) {
             exit 1
         }
         Write-Log "Backend ready at http://${HostAddr}:${Port}."
+        try {
+            $healthObj = Invoke-RestMethod -Uri "http://${HostAddr}:${Port}/api/health" -TimeoutSec 2 -ErrorAction SilentlyContinue
+            if ($healthObj -and $null -ne $healthObj.indexed_papers) {
+                Write-Log "Indexed papers loaded: $($healthObj.indexed_papers)"
+                if ([int]$healthObj.indexed_papers -lt 10) {
+                    Write-Log "Note: small local corpus ($($healthObj.indexed_papers) papers). Copy your Ubuntu data\scholartrace.db here or pass its path to launch.bat."
+                }
+            }
+        } catch { }
     }
 }
 

@@ -529,7 +529,7 @@ static int handle_analyze(struct mg_connection *conn, void *cbdata) {
     cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
     cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
-    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", true);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", cfg.exclude_bibliography);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
     cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 
@@ -655,7 +655,7 @@ static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata)
         free(body);
         send_error_json(conn, 400, "Bad Request",
                         "Explicit user consent (consent_external_search=true) is required before sending "
-                        "extracted document keywords or phrases to external academic search providers.");
+                        "extracted document keywords, phrases or citation DOIs to external academic search providers.");
         return 400;
     }
 
@@ -664,7 +664,7 @@ static int handle_analyze_online_start(struct mg_connection *conn, void *cbdata)
     cfg.w = mp_field_int(&form, "w", ST_DEFAULT_W);
     cfg.min_passage_length = mp_field_int(&form, "min_passage_length", ST_DEFAULT_MIN_PASSAGE_LEN);
     cfg.enable_lcs = mp_field_bool(&form, "enable_lcs", true);
-    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", true);
+    cfg.exclude_bibliography = mp_field_bool(&form, "exclude_bibliography", cfg.exclude_bibliography);
     cfg.exclude_quotes = mp_field_bool(&form, "exclude_quotes", false);
     cfg.exclude_insignificant_matches = mp_field_bool(&form, "exclude_insignificant_matches", true);
 

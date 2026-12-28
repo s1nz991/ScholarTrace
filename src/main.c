@@ -48,7 +48,7 @@ static void print_usage(const char *prog) {
             "  %s serve [--port 8080] [--db data/scholartrace.db] [--web web]\n"
             "  %s analyze <file|text> [--text] [--title T] [--db DB] [--k 5] [--w 4] [--min-len 8]\n"
             "                          [--no-lcs] [--include-bib] [--exclude-quotes] [--include-insignificant]\n"
-            "                          [--unified | --offline] [--no-semantic] [--max-queries 6] [--max-downloads 8] [--max-ref-downloads 25] [--timeout 180]\n"
+            "                          [--unified | --offline] [--no-semantic] [--max-queries 4] [--max-downloads 5] [--max-ref-downloads 25] [--timeout 150]\n"
             "                          [--online --consent] [--json out.json]\n"
             "  %s discover \"<query>\" [--field all|title|author|doi] [--provider all|openalex|arxiv|crossref|core|europe_pmc]\n"
             "                         [--open-access] [--per-page 10] [--db DB]\n"
@@ -382,7 +382,7 @@ int main(int argc, char **argv) {
                 opts.max_queries = atoi(find_opt(argc, argv, "--max-queries", "0"));
                 opts.max_downloads = atoi(find_opt(argc, argv, "--max-downloads", "0"));
                 opts.timeout_sec = atoi(find_opt(argc, argv, "--timeout", "0"));
-                opts.provider_filter = find_opt(argc, argv, "--provider", "openalex");
+                opts.provider_filter = find_opt(argc, argv, "--provider", "auto");
 
                 cJSON *report = st_run_online_analysis_sync(repo, &parsed, sub_title, &cfg, &opts, NULL, err, sizeof(err));
                 if (!report) {

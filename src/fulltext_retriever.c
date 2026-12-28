@@ -443,8 +443,10 @@ static void build_candidate_urls(
         }
     }
 
-    /* 7. OpenAlex DOI lookup if still no URLs (captures all locations + PMCID) */
-    if (allow_secondary_lookup && *out_count == 0 && cand->doi && cand->doi[0] && !(cancel_flag && *cancel_flag)) {
+    /* 7. OpenAlex DOI lookup when no URL exists or a non-OpenAlex provider supplied the candidate */
+    if (allow_secondary_lookup && *out_count < max_urls && cand->doi && cand->doi[0] &&
+        (*out_count == 0 || !cand->provider || strcmp(cand->provider, "openalex") != 0) &&
+        !(cancel_flag && *cancel_flag)) {
         StSearchRequest req;
         memset(&req, 0, sizeof(req));
         req.query = cand->doi;
@@ -812,6 +814,6 @@ int st_retrieve_and_index_paper(
     StRetrieveOutcome *out_outcome
 ) {
     return st_retrieve_and_index_paper_ex(
-        repo, candidate, NULL, 0, true, 0, timeout_sec, cancel_flag, out_outcome
+        repo, candidate, NULL, 0, true, 150, timeout_sec, cancel_flag, out_outcome
     );
 }

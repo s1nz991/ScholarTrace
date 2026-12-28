@@ -15,12 +15,12 @@ typedef struct {
     bool enable_online_discovery; /* true = resolve references + discover uncited online sources */
     bool enable_reference_check;  /* true = parse & resolve submitted paper bibliography */
     bool enable_semantic;         /* true = run hybrid sequence alignment + semantic embeddings */
-    int max_queries;              /* 0 = default (4 legacy / 6 unified), clamped 1..10 */
+    int max_queries;              /* 0 = default (4), clamped 1..10 */
     int max_candidates_per_query; /* 0 = default (6), clamped 1..15 */
-    int max_downloads;            /* 0 = default (5 legacy / 8 unified) for uncited sources, clamped 1..15 */
+    int max_downloads;            /* 0 = default (5) for uncited sources, clamped 1..15 */
     int max_ref_downloads;        /* 0 = default (25) for cited references, clamped 0..50 */
-    int timeout_sec;              /* 0 = default (60 legacy / 180 unified), clamped 5..300 */
-    const char *provider_filter;  /* NULL or "all" | "openalex" | "arxiv" | "crossref" */
+    int timeout_sec;              /* 0 = default (120 legacy / 150 unified), clamped 5..300 */
+    const char *provider_filter;  /* NULL or "openalex" | "all" | "arxiv" | "crossref" | "europe_pmc" */
 } StOnlineAnalysisOptions;
 
 /* Extract a bounded set of short academic search queries (keyword + distinctive passage phrases)

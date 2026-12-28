@@ -313,6 +313,7 @@ typedef struct {
     size_t papers_newly_indexed;
     size_t papers_already_indexed;
     size_t papers_compared;
+    size_t indexed_papers_at_start;
     size_t papers_inaccessible_or_failed;
     size_t references_total;
     size_t references_accessible;
@@ -369,6 +370,7 @@ static cJSON *build_coverage_json(
     cJSON_AddNumberToObject(o, "papers_already_indexed", (double)cov->papers_already_indexed);
     cJSON_AddNumberToObject(o, "papers_indexed", (double)(cov->papers_newly_indexed + cov->papers_already_indexed));
     cJSON_AddNumberToObject(o, "papers_compared", (double)cov->papers_compared);
+    cJSON_AddNumberToObject(o, "indexed_papers_at_start", (double)cov->indexed_papers_at_start);
     cJSON_AddNumberToObject(o, "papers_inaccessible_or_failed", (double)cov->papers_inaccessible_or_failed);
     cJSON_AddNumberToObject(o, "references_total", (double)cov->references_total);
     cJSON_AddNumberToObject(o, "references_accessible", (double)cov->references_accessible);
@@ -1573,6 +1575,9 @@ static cJSON *execute_online_pipeline(
 
     StCoverageTracker cov;
     memset(&cov, 0, sizeof(cov));
+    st_repo_lock(repo);
+    cov.indexed_papers_at_start = st_index_document_count(st_repo_get_index(repo));
+    st_repo_unlock(repo);
 
     /* Stage 1: Processing document */
     if (progress_cb) {

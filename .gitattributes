@@ -1,0 +1,4 @@
+# Keep shell scripts portable even with Git for Windows autocrlf enabled.
+*.sh text eol=lf
+Makefile text eol=lf
+*.bat text eol=crlf

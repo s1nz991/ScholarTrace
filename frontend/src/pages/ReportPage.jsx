@@ -754,8 +754,16 @@ export default function ReportPage({ report, onNavigate, onCorpusChanged }) {
                 <span>
                   Online candidates: <strong>{coverage.unique_candidates ?? 0}</strong>
                 </span>
+                {coverage.indexed_papers_at_start != null && (
+                  <span>
+                    Local papers at start: <strong>{coverage.indexed_papers_at_start}</strong>
+                  </span>
+                )}
                 <span>
                   Papers retrieved: <strong>{coverage.papers_retrieved ?? 0}</strong>
+                  {coverage.papers_newly_indexed > 0 && (
+                    <> ({coverage.papers_newly_indexed} newly indexed)</>
+                  )}
                 </span>
                 <span>
                   Papers compared:{' '}

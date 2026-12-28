@@ -1813,6 +1813,46 @@ static int test_31_reference_extraction_appendix_and_citation_attribution(void) 
     return 0;
 }
 
+/* Test 32: Windows CRLF line endings, Roman-numbered bibliography exclusion, and body-only search queries */
+static int test_32_windows_crlf_bibliography_and_reference_dois(void) {
+    const char *body =
+        "Electronic chemosensor arrays quantify volatile molecular responses across experimental "
+        "conditions. Calibrated microscopy measurements characterize thermal diffusion and "
+        "independent sampling under controlled laboratory environments. "
+        "Cross validation assesses descriptor stability and classification accuracy.\r\n\r\n"
+        "VII. REFERENCES\r\n"
+        "[1] Genetic Algorithms in Search, Optimization, and Machine Learning. DOI: 10.1234/example.2024.\r\n"
+        "[2] Bibliographyonly Bibliographyonly Bibliographyonly Bibliographyonly 10.1234/example.2024.\r\n"
+        "[3] Another citation DOI: 10.5678/sample-2025.\r\n";
+    StTokenizedDoc td;
+    StAnalysisConfig cfg = st_default_config();
+    ASSERT_TRUE(cfg.exclude_bibliography, "bibliography excluded by default");
+    ASSERT_TRUE(st_tokenize_text(body, "windows-ref", cfg.exclude_bibliography, false, &td) == 0,
+                "Windows-style text tokenized");
+    ASSERT_TRUE(td.excluded_bib_count > 10, "Roman-numbered CRLF bibliography excluded");
+
+    /* Body search queries must exclude reference-only words */
+    char **queries = NULL;
+    size_t count = 0;
+    ASSERT_TRUE(st_generate_search_queries(&td, 4, &queries, &count) == 0, "query generation");
+    ASSERT_TRUE(count > 0 && count <= 4, "query budget preserved");
+    for (size_t i = 0; i < count; i++) {
+        ASSERT_TRUE(strstr(queries[i], "bibliographyonly") == NULL, "reference words excluded from keyword search");
+    }
+    st_free_search_queries(queries, count);
+
+    /* Dedicated reference extractor extracts all CRLF references and DOIs */
+    StExtractedRef *refs = NULL;
+    size_t rcnt = 0;
+    ASSERT_TRUE(st_extract_references(body, strlen(body), &refs, &rcnt) == 0, "extract CRLF refs");
+    ASSERT_TRUE(rcnt == 3, "all 3 CRLF references extracted");
+    ASSERT_TRUE(refs[0].doi && strcmp(refs[0].doi, "10.1234/example.2024") == 0, "ref 1 DOI clean");
+    ASSERT_TRUE(refs[2].doi && strcmp(refs[2].doi, "10.5678/sample-2025") == 0, "ref 3 DOI clean");
+    st_extracted_refs_free(refs, rcnt);
+    st_tokenized_doc_free(&td);
+    return 0;
+}
+
 int main(void) {
     printf("=== ScholarTrace ISO C17 Automated Test Suite ===\n");
     RUN_TEST(test_01_identical_documents);
@@ -1842,6 +1882,7 @@ int main(void) {
     RUN_TEST(test_29_lru_bounded_cache_checkpoints_and_thread_safety);
     RUN_TEST(test_30_false_positive_stopword_and_coherence_regressions);
     RUN_TEST(test_31_reference_extraction_appendix_and_citation_attribution);
+    RUN_TEST(test_32_windows_crlf_bibliography_and_reference_dois);
 
     printf("------------------------------------------------\n");
     printf("C17 Test Results: %d passed, %d failed (total %d)\n", g_passed, g_failed, g_passed + g_failed);

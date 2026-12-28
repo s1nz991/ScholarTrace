@@ -19,7 +19,7 @@ CFLAGS_3P = -O2 -w -Ithird_party/sqlite -Ithird_party/cjson -Ithird_party/civetw
 ifeq ($(WIN32),1)
   LDFLAGS = -static-libgcc -lws2_32 -ladvapi32 -lpsapi -lm
   EXE_EXT = .exe
-  BUILD_DIR ?= build
+  BUILD_DIR ?= build-windows
 else
   LDFLAGS = -pthread -lm -ldl
   EXE_EXT =
@@ -106,4 +106,4 @@ bench: $(BENCH_BIN)
 	./$(BENCH_BIN)
 
 clean:
-	rm -rf $(BUILD_DIR) scholartrace scholartrace.exe
+	rm -rf build build-windows build-win scholartrace scholartrace.exe scholartrace.pdb tokenizer.lib

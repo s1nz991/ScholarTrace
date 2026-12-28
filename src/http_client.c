@@ -182,7 +182,7 @@ void st_load_online_config(StOnlineConfig *cfg) {
     cfg->max_disk_mb = read_env_int("SCHOLARTRACE_MAX_DISK_MB", 2048, 20, 20480);
     cfg->bulk_max_disk_mb = read_env_int("SCHOLARTRACE_BULK_MAX_DISK_MB", 2048, 50, 20480);
     cfg->bulk_workers = read_env_int("SCHOLARTRACE_BULK_WORKERS", 4, 1, 6);
-    cfg->online_timeout_sec = read_env_int("SCHOLARTRACE_ONLINE_TIMEOUT_SEC", 60, 10, 180);
+    cfg->online_timeout_sec = read_env_int("SCHOLARTRACE_ONLINE_TIMEOUT_SEC", 120, 10, 180);
     cfg->per_request_timeout_sec = read_env_int("SCHOLARTRACE_REQUEST_TIMEOUT_SEC", 18, 5, 45);
     int max_pdf_mb = read_env_int("SCHOLARTRACE_MAX_PDF_MB", 15, 2, 25);
     cfg->max_download_bytes = (size_t)max_pdf_mb * 1024U * 1024U;
